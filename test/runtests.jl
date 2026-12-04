@@ -38,6 +38,11 @@ using DelimitedFiles
         # logistic at carrying capacity has zero growth
         growth_rhs!(du, [100.0], (:lm, 0.2, 1.0, 1.0, 100.0), 0.0)
         @test isapprox(du[1], 0.0; atol = 1e-10)
+        # Gompertz measures time from t0 = params[6]; a 5-tuple means t0 = 0.
+        growth_rhs!(du, [10.0], (:gom, 0.5, 1.0, 0.2, 1.0), 0.0)
+        @test du[1] ≈ 5.0
+        growth_rhs!(du, [10.0], (:gom, 0.5, 1.0, 0.2, 1.0, 3.0), 3.0)
+        @test du[1] ≈ 5.0
         # unknown flag is an error, not silent garbage
         @test_throws ErrorException growth_rhs!(du, [1.0], (:nope, 0.2, 1.0, 1.0, 1.0), 0.0)
     end
@@ -221,6 +226,97 @@ using DelimitedFiles
         @test isfinite(out_grm.collinearity)
         @test out_grm.collinearity >= 1.0
         @test out_grm.identifiable isa Bool
+    end
+
+    @testset "Gompertz time origin (v0.3.1)" begin
+        # Closed form with time measured from the first observation:
+        # C(s) = C0 * exp((r/a) * (1 - exp(-a*s))), s = t - t[1].
+        r, a, C0 = 0.8, 0.15, 5.0
+        tA = collect(1.0:30.0)
+        tB = tA .+ 100.0
+        iA = solve_incidence(:gom, r, 1.0, a, 1.0, C0, tA)
+        iB = solve_incidence(:gom, r, 1.0, a, 1.0, C0, tB)
+        cum = C0 .* exp.((r / a) .* (1 .- exp.(-a .* (tA .- tA[1]))))
+        @test iA ≈ vcat(cum[1], diff(cum)) rtol = 1e-5
+        # Relabelling the time axis changes nothing.
+        @test iA ≈ iB rtol = 1e-6
+
+        # Regression: a window starting at week 26 needed r = 0.8*exp(0.15*26)
+        # ≈ 39 under the raw time label, beyond the cap of 20, so the fit
+        # failed. Now r is the growth rate at the window's start.
+        tw = collect(26.0:45.0)
+        yw = solve_incidence(:gom, r, 1.0, a, 1.0, C0, tw)
+        fw = fit_growth_model(:gom, tw, yw; dist = :poisson, n_restarts = 5)
+        @test fw.converged
+        @test isapprox(fw.r, r; rtol = 0.1)
+        @test isapprox(fw.a, a; rtol = 0.1)
+    end
+
+    @testset "growth-rate bounds (v0.3.1)" begin
+        # GGM has closed form C(s) = (C0^(1-p) + (1-p)*r*s)^(1/(1-p)).
+        r, p, C0 = 30.0, 0.5, 5.0
+        tg = collect(1.0:12.0)
+        yg = solve_incidence(:ggm, r, p, 1.0, 1.0, C0, tg)
+        cum = (C0^(1 - p) .+ (1 - p) * r .* (tg .- tg[1])) .^ (1 / (1 - p))
+        @test yg ≈ vcat(cum[1], diff(cum)) rtol = 1e-5
+
+        # The interval scales with the data for p-free models only.
+        lo, hi = GrowthFit.FitGrowthModel.default_rbounds(:ggm, tg, yg)
+        @test lo == 1e-4
+        @test hi ≈ 10 * maximum(yg)
+        @test GrowthFit.FitGrowthModel.default_rbounds(:lm, tg, yg) == (1e-4, 20.0)
+        @test GrowthFit.FitGrowthModel.default_rbounds(:gom, tg, yg) == (1e-4, 20.0)
+        # Never narrower than the old cap, even on tiny counts.
+        @test GrowthFit.FitGrowthModel.default_rbounds(:ggm, tg, fill(0.5, 12))[2] == 20.0
+        # Scaled by the time step.
+        @test GrowthFit.FitGrowthModel.default_rbounds(:ggm, 2 .* tg, yg)[2] ≈ hi / 2
+
+        # A growth rate above the old cap of 20 is now reachable.
+        Random.seed!(3)
+        fg = fit_growth_model(:ggm, tg, yg; dist = :poisson, n_restarts = 10)
+        @test fg.converged
+        @test fg.r > 20
+        @test isapprox(fg.r, r; rtol = 0.1)
+        @test isapprox(fg.p_exp, p; rtol = 0.1)
+
+        # rbounds overrides the interval, for any model.
+        fr = fit_growth_model(:ggm, tg, yg; dist = :poisson, n_restarts = 2,
+                              rbounds = (1e-3, 5.0))
+        @test fr.r <= 5.0 + 1e-9
+        @test_throws ErrorException fit_growth_model(:ggm, tg, yg; rbounds = (2.0, 1.0))
+        @test_throws ErrorException fit_growth_model(:ggm, tg, yg; rbounds = (0.0, 1.0))
+
+        # Bootstrap replicates share one interval, and honour rbounds.
+        bb = run_bootstrap(:ggm, tg, yg, fr; dist = :poisson, M = 8,
+                           seed = 1, rbounds = (1e-3, 5.0))
+        @test all(bb.params[:, 1] .<= 5.0 + 1e-9)
+    end
+
+    @testset "Gompertz rolling windows (v0.3.1)" begin
+        r, a = 0.8, 0.15
+        t = collect(1.0:30.0)
+        y = solve_incidence(:gom, r, 1.0, a, 1.0, 5.0, t)
+
+        # Relabelling a window's time axis no longer changes its fit. Through
+        # v0.3.0 the second fit needed r larger by exp(a*10) ≈ 4.5.
+        tw, yw = t[11:25], y[11:25]
+        f1 = fit_growth_model(:gom, tw, yw; dist = :poisson, n_restarts = 3,
+                              rng = Random.Xoshiro(9))
+        f2 = fit_growth_model(:gom, tw .- 10, yw; dist = :poisson, n_restarts = 3,
+                              rng = Random.Xoshiro(9))
+        @test isapprox(f1.r, f2.r; rtol = 1e-4)
+        @test isapprox(f1.a, f2.a; rtol = 1e-4)
+
+        # Late windows stay well inside the interval for r.
+        rwg = rolling_windows(:gom, t, y; windowsize = 15, dist = :poisson,
+                              M = 4, n_restarts = 3, windows = 1:5:16,
+                              seed = 5, verbose = false)
+        @test length(rwg) == 4
+        for w in rwg
+            @test w.fit.converged
+            @test w.fit.r < 20 - 1e-6
+            @test isfinite(w.calibration.WIS)
+        end
     end
 
     @testset "compute_aicc" begin

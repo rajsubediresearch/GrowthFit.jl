@@ -266,7 +266,8 @@ forecast_skill_by_step(rw)      # one row per window x horizon step
 `windowsize`, `forecast_horizon`, `windows`, `dist`, `M` and `seed` as
 above. `alpha0`, `n_restarts`, `Kmax_mult` and `polish` are passed through
 to `fit_growth_model`; `n_restarts_boot` and `noise_reps` to
-`run_bootstrap`. `verbose = true` prints one line per window as it finishes,
+`run_bootstrap`; `rbounds` to both. Left as `nothing`, each window gets
+the interval `default_rbounds` computes from its own observations. `verbose = true` prints one line per window as it finishes,
 which a long run needs -- pass `false` for silence.
 
 # Cost
@@ -305,6 +306,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          noise_reps::Int = 20,
                          Kmax_mult::Float64 = 1000.0,
                          polish::Bool = true,
+                         rbounds = nothing,
                          seed::Union{Nothing,Integer} = nothing,
                          rng = Random.default_rng(),
                          verbose::Bool = true)
@@ -355,14 +357,14 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
         fit = fit_growth_model(flag, tw, yw;
                                dist = dist, alpha0 = alpha0,
                                n_restarts = n_restarts, Kmax_mult = Kmax_mult,
-                               polish = polish,
+                               polish = polish, rbounds = rbounds,
                                rng = Random.Xoshiro(hash((master, i, :fit))))
 
         boot = run_bootstrap(flag, tw, yw, fit;
                              dist = dist, M = M,
                              forecast_horizon = forecast_horizon,
                              n_restarts_boot = n_restarts_boot,
-                             noise_reps = noise_reps,
+                             noise_reps = noise_reps, rbounds = rbounds,
                              seed = hash((master, i, :boot)))
 
         cal = compute_calibration_performance(boot, yw)
