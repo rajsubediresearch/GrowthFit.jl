@@ -12,7 +12,7 @@ module BootstrapUncertainty
 
 using Random, Distributions, Statistics
 
-using ..FitGrowthModel: solve_incidence, fit_growth_model, FitResult
+using ..FitGrowthModel: solve_incidence, fit_growth_model, FitResult, default_rbounds
 
 export BootstrapResult, simulate_noisy_curve, run_bootstrap,
        compute_calibration_performance, compute_forecast_performance
@@ -62,7 +62,7 @@ end
 """
     run_bootstrap(flag, timevect, ydata, point_fit; dist=:nb1, M=300,
                   forecast_horizon=0, n_restarts_boot=1, noise_reps=20,
-                  seed=nothing, rng=Random.default_rng())
+                  seed=nothing, rbounds=nothing, rng=Random.default_rng())
 
 Run `M` bootstrap replicates. `point_fit` is a `FitResult` from
 `fit_growth_model` on the original data -- each replicate is warm-started
@@ -71,6 +71,14 @@ SLSQP reliably finds the right basin from a good warm start, so heavy
 multistart per replicate is usually unnecessary overhead -- see project
 history where this was identified as a real speedup opportunity that wasn't
 tested in the R version).
+
+## Bounds on `r`
+
+Every replicate is fitted with the same interval for `r`: `rbounds` if given,
+otherwise `default_rbounds` computed once from the observed `ydata`. A
+data-scaled interval recomputed for each resampled series would move with
+the noise and could exclude the fitted value (GrowthPredict fixes the
+bootstrap box to the observed-data fit for the same reason).
 
 ## Reproducibility
 
@@ -105,6 +113,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
                        point_fit::FitResult; dist::Symbol=:nb1, M::Int=300,
                        forecast_horizon::Int=0, n_restarts_boot::Int=1, noise_reps::Int=20,
                        seed::Union{Nothing,Integer}=nothing,
+                       rbounds=nothing,
                        rng=Random.default_rng())
     I0 = ydata[1]
     n_cal = length(timevect)
@@ -125,6 +134,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     # stream per replicate index. Replicate j always gets stream j, however
     # @threads happens to chunk the loop.
     master = seed === nothing ? rand(rng, UInt64) : UInt64(seed)
+    rb = rbounds === nothing ? default_rbounds(flag, timevect, ydata) : rbounds
     rngs = [Random.Xoshiro(hash((master, j))) for j in 1:M]
 
     Threads.@threads for j in 1:M
@@ -133,7 +143,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
 
         best = fit_growth_model(flag, timevect, boot_data;
                                 dist=dist, alpha0=point_fit.alpha,
-                                n_restarts=n_restarts_boot, rng=rng_j)
+                                n_restarts=n_restarts_boot, rbounds=rb, rng=rng_j)
 
         # Fallback to the point estimate if this replicate failed to converge,
         # so one bad replicate doesn't propagate NaNs through the whole matrix

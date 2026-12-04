@@ -43,10 +43,13 @@ Solve the growth ODE for the given parameters and return WEEKLY INCIDENCE
 (not cumulative) at each time in `timevect`. Returns `nothing` if the solve
 fails or produces non-finite output, so callers can treat that as an invalid
 parameter region (mirrors R's `solve_ode()` returning NA).
+
+Time in the Gompertz model is measured from `timevect[1]` (see
+`growth_rhs!`), so its `r` is the growth rate at the first time point.
 """
 function solve_incidence(flag, r, p_exp, a, K, I0, timevect; reltol=1e-8, abstol=1e-8)
     tspan = (timevect[1], timevect[end])
-    params = (flag, r, p_exp, a, K)
+    params = (flag, r, p_exp, a, K, timevect[1])
     # Promote the initial condition to match the parameter element type (Dual
     # during AD, Float64 otherwise) so OrdinaryDiffEq's dual-number
     # propagation works correctly through the solve.
@@ -136,6 +139,37 @@ function negloglik(yfit::AbstractVector, ydata::AbstractVector, dist::Symbol, al
     end
 end
 
+# Models whose deceleration exponent p is estimated; for these, r has units
+# of cases^(1-p) per unit time and its interval is scaled to the data.
+const _P_FREE_MODELS = (:ggm, :glm, :grm)
+
+"""
+    default_rbounds(flag, timevect, ydata) -> (lower, upper)
+
+The interval `fit_growth_model` searches for `r` when `rbounds` is not given:
+`(1e-4, max(20, 10*max(ydata)/Δt))` for `:ggm`, `:glm` and `:grm`, and
+`(1e-4, 20)` for the other models. `run_bootstrap` computes it once from the
+observed data and gives every replicate the same interval.
+"""
+function default_rbounds(flag::Symbol, timevect::AbstractVector, ydata::AbstractVector)
+    rlb, rub = 1e-4, 20.0
+    if flag in _P_FREE_MODELS
+        n = length(timevect)
+        dt = n > 1 ? (timevect[end] - timevect[1]) / (n - 1) : 1.0
+        dt = dt > 0 ? dt : 1.0
+        rub = max(rub, 10 * max(maximum(ydata), 1.0) / dt)
+    end
+    return (rlb, rub)
+end
+
+function _check_rbounds(rb)
+    length(rb) == 2 || error("rbounds must be (lower, upper), got $rb")
+    lo, hi = Float64(rb[1]), Float64(rb[2])
+    (0 < lo <= hi && isfinite(hi)) ||
+        error("rbounds must satisfy 0 < lower <= upper < Inf, got ($lo, $hi)")
+    return (lo, hi)
+end
+
 struct FitResult
     flag::Symbol
     r::Float64
@@ -151,7 +185,8 @@ end
 
 """
     fit_growth_model(flag, timevect, ydata; dist=:nb1, alpha0=1.0,
-                      n_restarts=5, Kmax_mult=1000.0, polish=true)
+                      n_restarts=5, Kmax_mult=1000.0, polish=true,
+                      rbounds=nothing)
 
 Fit a single growth model to `ydata` via SLSQP (NLopt) with `n_restarts`
 random restarts (plus one warm start from a simple heuristic guess), keeping
@@ -166,12 +201,30 @@ the default). This matters most under `dist=:normal`, where SLSQP can stall
 and return its starting point; see the comment at the polish step. Pass
 `polish=false` to recover pre-v0.2.0 behaviour.
 
+## Bounds on the growth rate `r`
+
+For the models with a free deceleration exponent (`:ggm`, `:glm`, `:grm`),
+`r` is searched in `[1e-4, max(20, 10*max(ydata)/Δt)]`, where `Δt` is the
+mean spacing of `timevect`. In `dx = r*x^p*(...)` the unit of `r` is
+cases^(1-p) per unit time, so with `p < 1` it scales with the counts, and
+the fixed cap of 20 used through v0.3.0 could bind on real data. The
+scaling follows GrowthPredict v1.1.0; the floor of 20 keeps the interval
+from ever being narrower than before. The other models keep `[1e-4, 20]`.
+
+Restart points for those three models draw `r` on the log scale, since the
+interval can span several orders of magnitude.
+
+`rbounds = (lower, upper)` replaces the interval for any model. With GRM,
+`r` can still end on its upper bound when `a` is near zero, because the
+two trade off; read `r` and `a` of such a fit together.
+
 Returns a `FitResult`.
 """
 function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::AbstractVector;
                            dist::Symbol=:nb1, alpha0::Float64=1.0,
                            n_restarts::Int=5, Kmax_mult::Float64=1000.0,
                            polish::Bool=true,
+                           rbounds=nothing,
                            rng=Random.default_rng())
     I0 = ydata[1]
     data_sum = sum(ydata)
@@ -181,7 +234,8 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # still bounded (kept fixed at 1 via LB==UB) so the optimizer's
     # parameter vector length stays constant across models.
     Kmax = max(Kmax_mult * data_sum, 1000.0)
-    rlb, rub = 1e-4, 20.0
+    rlb, rub = rbounds === nothing ? default_rbounds(flag, timevect, ydata) :
+                                     _check_rbounds(rbounds)
 
     bounds = Dict(
         :exp  => (lb=[rlb, 1.0, 1.0, 1.0],       ub=[rub, 1.0, 1.0, 1.0]),
@@ -190,7 +244,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
         :grm  => (lb=[rlb, 0.01, 0.0, 1.0],      ub=[rub, 1.0, 10.0, Kmax]),
         :lm   => (lb=[rlb, 1.0, 1.0, 20.0],      ub=[rub, 1.0, 1.0, Kmax]),
         :rich => (lb=[rlb, 1.0, 0.0, 1.0],       ub=[rub, 1.0, 10.0, Kmax]),
-        :gom  => (lb=[1e-4, 1.0, 0.0, 1.0],      ub=[20.0, 1.0, 10.0, 1.0]),
+        :gom  => (lb=[rlb, 1.0, 0.0, 1.0],       ub=[rub, 1.0, 10.0, 1.0]),
     )
     lb4, ub4 = bounds[flag].lb, bounds[flag].ub
     # alpha bound appended as a 5th dimension (only meaningful for dist=:nb1)
@@ -212,8 +266,15 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # Warm-start guess + n_restarts random draws within bounds
     guesses = Vector{Vector{Float64}}()
     push!(guesses, [max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0])
+    log_r = flag in _P_FREE_MODELS && ub[1] > lb[1]
     for _ in 1:n_restarts
-        push!(guesses, lb .+ rand(rng, length(lb)) .* (ub .- lb))
+        u = rand(rng, length(lb))
+        z = lb .+ u .* (ub .- lb)
+        # With a data-scaled interval, uniform draws would put nearly every
+        # restart at an r far too large to evaluate. Same number of random
+        # draws either way, so the other coordinates are unchanged.
+        log_r && (z[1] = exp(log(lb[1]) + u[1] * (log(ub[1]) - log(lb[1]))))
+        push!(guesses, z)
     end
 
     for z0 in guesses

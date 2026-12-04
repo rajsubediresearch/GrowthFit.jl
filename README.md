@@ -95,7 +95,11 @@ rate, `p` the deceleration-of-growth parameter, `a` a shape parameter, and
 | `:glm`  | Generalized Logistic Model (GLM)  | `dx = r·x^p·(1 − x/K)`     | `r, p, K`       |
 | `:rich` | Richards Model (RICH)             | `dx = r·x·(1 − (x/K)^a)`   | `r, a, K`       |
 | `:grm`  | Generalized Richards Model (GRM)  | `dx = r·x^p·(1 − (x/K)^a)` | `r, p, a, K`    |
-| `:gom`  | Gompertz Model (GOM)              | `dx = r·x·exp(−a·t)`       | `r, a`          |
+| `:gom`  | Gompertz Model (GOM)              | `dx = r·x·exp(−a·(t−t₀))`  | `r, a`          |
+
+In the Gompertz model `t₀` is the first time point of the series being
+fitted, so `r` is the growth rate at its start (since v0.3.1; before, the raw
+time label was used, which mattered for windows starting after week 0).
 
 Note that GLM here is the Generalized *Logistic* Model, not the generalized
 linear model of `GLM.jl`.
@@ -279,6 +283,20 @@ caution even when the fit looks good — and remember the diagnostic describes
 the surface near your fit, not everywhere.
 
 **`fit_growth_model` has no `seed` argument.** See Reproducibility above.
+
+**Bounds on the growth rate.** For GGM, GLM and GRM, `r` is searched up to
+`10 × max(cases)` per time step (at least 20), because with `p < 1` it scales
+with the counts; the other models keep `r ≤ 20`. Pass `rbounds = (lo, hi)`
+to `fit_growth_model`, `run_bootstrap` or `rolling_windows` to set it. With
+GRM, `r` can still end on its bound when `a` is near zero, since the two
+trade off — read them together. With `r` free, `p` falls towards its floor
+of 0.01 on windows that cover only the declining tail: a large `r` with a
+small `p` describes a flattening curve. On the bundled Jalisco series this
+improved the in-window fit of GGM, GLM and GRM on the tail (AICc lower by up
+to 25) but made GLM's and GRM's tail forecasts worse; the old cap of 20 had
+been acting as an accidental constraint. Mean forecast skill across all
+windows was essentially unchanged. If that matters for your data, compare
+with `rbounds = (1e-4, 20.0)`.
 
 **These are single-wave models.** Multi-wave epidemics, mid-outbreak
 interventions, and reporting artifacts all break the assumption that one
