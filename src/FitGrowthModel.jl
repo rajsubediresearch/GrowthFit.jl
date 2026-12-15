@@ -213,6 +213,9 @@ The error structures `fit_growth_model` accepts:
 """
 const ERROR_STRUCTURES = (:normal, :poisson, :nb1, :nb2, :nbpow)
 
+# Names of the seven coordinates of the search vector, in order.
+const _PARAM_NAMES = (:r, :p, :a, :K, :alpha, :d, :I0)
+
 # Parameters an error structure adds to the trajectory parameters, for AICc:
 # the residual variance under :normal, alpha under the negative binomials,
 # and alpha and d under :nbpow.
@@ -234,6 +237,13 @@ under `:normal` (NaN when no degrees of freedom remain); 1 under
 `d` is the variance exponent: estimated under `:nbpow`, 2 under `:nb2`,
 1 otherwise. `I0` is the initial value, `I0_fixed` whether it was held at the
 first observation (the default) or estimated (`fix_I0 = false`).
+
+`at_lower` and `at_upper` list the estimated parameters (among `:r`, `:p`,
+`:a`, `:K`, `:alpha`, `:d`, `:I0`) whose estimate ended on the lower or
+upper end of its search interval. An estimate on a bound means the data
+did not locate that parameter inside the interval: read it, and the
+parameters it trades off against, with care. Held-fixed parameters are
+never listed.
 """
 struct FitResult
     flag::Symbol
@@ -248,6 +258,8 @@ struct FitResult
     converged::Bool
     d::Float64
     I0_fixed::Bool
+    at_lower::Vector{Symbol}
+    at_upper::Vector{Symbol}
 end
 
 """
@@ -503,12 +515,24 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # returned point so it is exactly the likelihood of that point.
     best === nothing || (best_obj = nll_z(best))
 
+    # Which estimated coordinates ended on a bound (v0.4.0). Checked on the
+    # unit cube, so the tolerance is relative to each search interval (on the
+    # log scale for r, K and alpha). Follows GrowthPredict's fitDiagnostics
+    # atLB / atUB.
+    at_lower, at_upper = Symbol[], Symbol[]
+    if best_u !== nothing
+        for (j, i) in enumerate(free)
+            best_u[j] <= 1e-6 && push!(at_lower, _PARAM_NAMES[i])
+            best_u[j] >= 1 - 1e-6 && push!(at_upper, _PARAM_NAMES[i])
+        end
+    end
+
     if best === nothing
         if first_error !== nothing
             @warn "All optimizer attempts failed for flag=$flag. First exception was:" exception=(first_error, catch_backtrace())
         end
         return FitResult(flag, NaN, NaN, NaN, NaN, I0, alpha0, fill(NaN, length(timevect)),
-                         Inf, false, NaN, fix_I0)
+                         Inf, false, NaN, fix_I0, Symbol[], Symbol[])
     end
 
     r, p_exp, a, K, alpha, d, I0 = best
@@ -528,7 +552,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     end
     return FitResult(flag, r, p_exp, a, K, I0, alpha,
                      fitcurve === nothing ? fill(NaN, length(timevect)) : fitcurve,
-                     best_obj, true, d, fix_I0)
+                     best_obj, true, d, fix_I0, at_lower, at_upper)
 end
 
 end # module

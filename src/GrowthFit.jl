@@ -65,6 +65,7 @@ export
     # BootstrapUncertainty
     BootstrapResult, simulate_noisy_curve, run_bootstrap,
     compute_calibration_performance, compute_forecast_performance, baseline_forecast,
+    bound_shares,
     # RollingWindows
     rolling_windows, RollingWindowResult, WindowFit, compute_aicc,
     parameter_trajectory, skill_trajectory, forecast_skill_by_step, skill_vs_baseline,

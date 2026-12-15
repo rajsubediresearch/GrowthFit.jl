@@ -549,6 +549,53 @@ import SpecialFunctions
         @test sb.rel_WIS[1] ≈ sum(fs.WIS[fs.horizon_step .== 1]) / sum(fs.WIS_baseline[fs.horizon_step .== 1])
     end
 
+    @testset "bound flags (v0.4.0)" begin
+        timevect = collect(1.0:25.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        y = simulate_noisy_curve(clean, :poisson, 1.0, Random.Xoshiro(4))
+
+        # A well-determined fit: nothing on a bound.
+        f = fit_growth_model(:lm, timevect, y; dist = :poisson, rng = Random.Xoshiro(1))
+        @test isempty(f.at_lower) && isempty(f.at_upper)
+
+        # An interval for r that excludes the truth: r ends on its upper bound.
+        fr = fit_growth_model(:lm, timevect, y; dist = :poisson, rbounds = (1e-3, 0.1),
+                              rng = Random.Xoshiro(1))
+        @test :r in fr.at_upper
+
+        # Jalisco's situation: first observation 1, curve really starting near
+        # 20. The estimated initial value is capped at 5 * max(1, y1) = 5.
+        y2 = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 20.0, timevect)
+        y2[1] = 1.0
+        fi = fit_growth_model(:lm, timevect, y2; dist = :poisson, fix_I0 = false,
+                              rng = Random.Xoshiro(1))
+        @test isapprox(fi.I0, 5.0; atol = 1e-3)
+        @test :I0 in fi.at_upper
+
+        # Fixed parameters are never flagged (p and a are held at 1 for LM).
+        @test !(:p in fr.at_upper) && !(:a in fr.at_lower) && !(:I0 in fr.at_upper)
+
+        # Bootstrap: share of replicates on each bound. Replicates are simulated
+        # from the unconstrained fit (r ≈ 0.35) and refitted with r ≤ 0.1, so
+        # every one ends on the upper bound. (Bootstrapping `fr` instead would
+        # simulate from r = 0.1, and only some replicates would.)
+        b = run_bootstrap(:lm, timevect, y, f; dist = :poisson, M = 10, seed = 2,
+                          rbounds = (1e-3, 0.1))
+        sh = bound_shares(b)
+        @test sh.param[1] == :r && sh.upper[1] == 1.0
+        @test size(b.bound_flags) == (10, 7)
+
+        # Rolling windows report hits per window.
+        rw = rolling_windows(:lm, timevect, y; windowsize = 12, dist = :poisson, M = 4,
+                             n_restarts = 2, windows = 1:2, seed = 3, verbose = false,
+                             rbounds = (1e-3, 0.1))
+        st = skill_trajectory(rw)
+        @test all(occursin("r_upper", s) for s in st.bounds_hit)
+        redirect_stdout(devnull) do
+            @test (show(stdout, MIME"text/plain"(), rw); true)
+        end
+    end
+
     @testset "compute_aicc" begin
         # Noisy rather than noiseless: a fit to its own generating curve can
         # drive SSE to within rounding of zero, where the least-squares AICc

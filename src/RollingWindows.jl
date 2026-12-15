@@ -224,6 +224,11 @@ function Base.show(io::IO, ::MIME"text/plain", rw::RollingWindowResult)
               " over ", length(scored), " scored window",
               length(scored) == 1 ? "" : "s")
     end
+    nb = count(w -> !isempty(w.fit.at_lower) || !isempty(w.fit.at_upper), rw.windows)
+    if nb > 0
+        print(io, "\n  bounds: ", nb, " of ", nw, " window fits ended with a parameter ",
+              "on its search bound (see skill_trajectory(rw).bounds_hit)")
+    end
 end
 
 Base.show(io::IO, rw::RollingWindowResult) =
@@ -410,6 +415,10 @@ end
 # Accessors
 # ---------------------------------------------------------------------------
 
+# e.g. "r_upper, alpha_lower"; "" when nothing is on a bound.
+_bounds_text(f) = join(vcat([string(p, "_lower") for p in f.at_lower],
+                           [string(p, "_upper") for p in f.at_upper]), ", ")
+
 const _PARAM_COLS = (:r, :p, :a, :K, :alpha, :d, :I0)
 
 """
@@ -519,7 +528,8 @@ function skill_trajectory(rw::RollingWindowResult)
             Coverage95PI_fc = COV_fc, WIS_fc = WIS_fc,
             MAE_fc_baseline = MAE_bl, WIS_fc_baseline = WIS_bl,
             rWIS_fc = WIS_fc ./ WIS_bl,
-            steps_scored = steps)
+            steps_scored = steps,
+            bounds_hit = [_bounds_text(w.fit) for w in rw.windows])
 end
 
 """

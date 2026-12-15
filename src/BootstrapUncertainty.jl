@@ -16,7 +16,7 @@ using ..FitGrowthModel: solve_incidence, fit_growth_model, FitResult, default_rb
 
 export BootstrapResult, simulate_noisy_curve, run_bootstrap,
        compute_calibration_performance, compute_forecast_performance,
-       baseline_forecast
+       baseline_forecast, bound_shares
 
 """
     simulate_noisy_curve(mean_curve, dist, alpha, rng; d = 1.0, draw_first = false)
@@ -74,6 +74,7 @@ struct BootstrapResult
     forecast_curves::Matrix{Float64} # length(timevect_forecast) x M, clean (no obs noise)
     forecast_noisy::Matrix{Float64}  # length(timevect_forecast) x (M*20), WITH obs noise (for PI bands)
     n_success::Int
+    bound_flags::Matrix{Int8}        # M x 7, same columns as params: -1 on lower bound, +1 on upper, 0 inside
 end
 
 """
@@ -182,6 +183,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     n_fc = length(timevect_forecast)
 
     params = zeros(M, 7)
+    bound_flags = zeros(Int8, M, 7)
     fit_curves = zeros(n_cal, M)
     forecast_curves = zeros(n_fc, M)
     forecast_noisy_list = Vector{Matrix{Float64}}(undef, M)
@@ -224,6 +226,10 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
         use = best.converged && isfinite(best.objective) ? best : point_fit
 
         params[j, :] = [use.r, use.p_exp, use.a, use.K, use.alpha, use.d, use.I0]
+        for (c, nm) in enumerate((:r, :p, :a, :K, :alpha, :d, :I0))
+            nm in use.at_lower && (bound_flags[j, c] = -1)
+            nm in use.at_upper && (bound_flags[j, c] = 1)
+        end
 
         curve_full = solve_incidence(flag, use.r, use.p_exp, use.a, use.K, use.I0,
                                      timevect_forecast)
@@ -248,7 +254,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     forecast_noisy = hcat(forecast_noisy_list...)
 
     return BootstrapResult(flag, dist, params, fit_curves, forecast_curves,
-                           forecast_noisy, n_success)
+                           forecast_noisy, n_success, bound_flags)
 end
 
 """
@@ -305,6 +311,24 @@ function compute_calibration_performance(result::BootstrapResult, ydata::Abstrac
     wis = mean(wis_per_t)
 
     return (MAE=mae, MSE=mse, Coverage95PI=coverage, WIS=wis)
+end
+
+"""
+    bound_shares(boot)
+
+For each parameter, the share of bootstrap replicates whose estimate ended on
+the lower and on the upper end of its search interval (GrowthPredict reports
+the same for its refits). A large share means the interval for that
+parameter is set by the search bounds, not by the data.
+
+Returns a column table: `param`, `lower`, `upper`.
+"""
+function bound_shares(boot::BootstrapResult)
+    M = size(boot.bound_flags, 1)
+    names = [:r, :p, :a, :K, :alpha, :d, :I0]
+    lower = [count(==(-1), view(boot.bound_flags, :, c)) / M for c in 1:7]
+    upper = [count(==(1), view(boot.bound_flags, :, c)) / M for c in 1:7]
+    return (param = names, lower = lower, upper = upper)
 end
 
 # Weighted interval score of observation `y` against a predictive sample, with
