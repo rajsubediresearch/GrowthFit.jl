@@ -18,15 +18,17 @@ export BootstrapResult, simulate_noisy_curve, run_bootstrap,
        compute_calibration_performance, compute_forecast_performance
 
 """
-    simulate_noisy_curve(mean_curve, dist, alpha)
+    simulate_noisy_curve(mean_curve, dist, alpha, rng; d = 1.0)
 
 Simulate one noisy observation realization around `mean_curve` (a vector of
 weekly incidence means) under the chosen error structure. Used both to build
 bootstrap resampled datasets and (with more replicates) to build forecast
-prediction-interval bands.
+prediction-interval bands. Negative binomial noise has variance
+`mu + alpha*mu^d`, with `d = 1` (`:nb1`), 2 (`:nb2`) or the given `d`
+(`:nbpow`).
 """
 function simulate_noisy_curve(mean_curve::AbstractVector, dist::Symbol, alpha::Float64,
-                              rng=Random.default_rng())
+                              rng=Random.default_rng(); d::Real = 1.0)
     n = length(mean_curve)
     out = similar(mean_curve)
     out[1] = mean_curve[1]
@@ -42,6 +44,17 @@ function simulate_noisy_curve(mean_curve::AbstractVector, dist::Symbol, alpha::F
             p_ = mu / var_
             r_ = mu * p_ / (1 - p_)
             out[t] = rand(rng, NegativeBinomial(r_, p_))
+        elseif dist == :nb2 || dist == :nbpow
+            dd = dist == :nb2 ? 2.0 : d
+            extra = alpha * mu^dd              # variance above Poisson
+            if extra <= 1e-10 * mu
+                # Overdispersion too small to represent: NB(size, p) with p
+                # rounding to 1 would fail, and the draw is Poisson anyway.
+                out[t] = rand(rng, Poisson(mu))
+            else
+                sz = mu^2 / extra
+                out[t] = rand(rng, NegativeBinomial(sz, sz / (sz + mu)))
+            end
         else
             error("Unknown error structure: $dist")
         end
@@ -52,7 +65,7 @@ end
 struct BootstrapResult
     flag::Symbol
     dist::Symbol
-    params::Matrix{Float64}          # M x 5: r, p_exp, a, K, alpha
+    params::Matrix{Float64}          # M x 6: r, p_exp, a, K, alpha, d
     fit_curves::Matrix{Float64}      # length(timevect) x M, calibration period, clean
     forecast_curves::Matrix{Float64} # length(timevect_forecast) x M, clean (no obs noise)
     forecast_noisy::Matrix{Float64}  # length(timevect_forecast) x (M*20), WITH obs noise (for PI bands)
@@ -165,7 +178,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
         vcat(timevect, timevect[end] .+ (1:forecast_horizon)) : timevect
     n_fc = length(timevect_forecast)
 
-    params = zeros(M, 5)
+    params = zeros(M, 6)
     fit_curves = zeros(n_cal, M)
     forecast_curves = zeros(n_fc, M)
     forecast_noisy_list = Vector{Matrix{Float64}}(undef, M)
@@ -184,12 +197,13 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     # (which reaches the other basin when the fit is poorly determined).
     # Through v0.3.2 replicates used only the heuristic guess plus a random
     # restart, despite the docstring.
-    start0 = [point_fit.r, point_fit.p_exp, point_fit.a, point_fit.K, point_fit.alpha]
+    start0 = [point_fit.r, point_fit.p_exp, point_fit.a, point_fit.K, point_fit.alpha, point_fit.d]
     rngs = [Random.Xoshiro(hash((master, j))) for j in 1:M]
 
     Threads.@threads for j in 1:M
         rng_j = rngs[j]
-        boot_data = simulate_noisy_curve(point_fit.fitcurve, dist, point_fit.alpha, rng_j)
+        boot_data = simulate_noisy_curve(point_fit.fitcurve, dist, point_fit.alpha, rng_j;
+                                         d = point_fit.d)
 
         best = fit_growth_model(flag, timevect, boot_data;
                                 dist=dist, alpha0=point_fit.alpha,
@@ -202,7 +216,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
         # (mirrors the R version's fallback-to-point-estimate behavior).
         use = best.converged && isfinite(best.objective) ? best : point_fit
 
-        params[j, :] = [use.r, use.p_exp, use.a, use.K, use.alpha]
+        params[j, :] = [use.r, use.p_exp, use.a, use.K, use.alpha, use.d]
 
         curve_full = solve_incidence(flag, use.r, use.p_exp, use.a, use.K, I0, timevect_forecast)
         if curve_full === nothing || any(!isfinite, curve_full)
@@ -214,7 +228,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
         noisy = zeros(n_fc, noise_reps)
         for k in 1:noise_reps
             noisy[:, k] = any(!isfinite, curve_full) ? fill(NaN, n_fc) :
-                          simulate_noisy_curve(curve_full, dist, use.alpha, rng_j)
+                          simulate_noisy_curve(curve_full, dist, use.alpha, rng_j; d = use.d)
         end
         forecast_noisy_list[j] = noisy
 

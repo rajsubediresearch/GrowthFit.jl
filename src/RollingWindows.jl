@@ -31,7 +31,7 @@ module RollingWindows
 using Random, Statistics
 
 using ..GrowthModels: MODEL_NPARAMS, MODEL_NAMES
-using ..FitGrowthModel: FitResult, fit_growth_model
+using ..FitGrowthModel: FitResult, fit_growth_model, ERROR_STRUCTURES, _n_dispersion
 using ..BootstrapUncertainty: BootstrapResult, run_bootstrap,
                               compute_calibration_performance,
                               compute_forecast_performance
@@ -52,14 +52,15 @@ Small-sample-corrected Akaike information criterion for a single
     AICc = -2*logL + 2k + 2k(k+1)/(n - k - 1)
 
 `k` counts the model's free trajectory parameters plus one for any estimated
-dispersion: `+1` for `alpha` under `:nb1`, `+1` for the residual variance
-under `:normal`, nothing extra under `:poisson` (whose variance is fixed to
-the mean).
+dispersion: `+1` for `alpha` under `:nb1` and `:nb2`, `+2` for `alpha` and
+`d` under `:nbpow`, `+1` for the residual variance under `:normal`, nothing
+extra under `:poisson` (whose variance is fixed to the mean).
 
 The two likelihood branches differ because `FitResult.objective` is not the
 same quantity under every error structure:
 
-  * `:poisson`, `:nb1` -- the objective *is* the negative log-likelihood, so
+  * `:poisson` and the negative binomials -- the objective *is* the negative
+    log-likelihood, so
     `-2logL = 2 * objective`.
   * `:normal` -- the objective is the residual sum of squares. The Gaussian
     log-likelihood concentrated over its unknown variance gives
@@ -91,15 +92,9 @@ function compute_aicc(fit::FitResult, dist::Symbol;
                       n_obs::Integer = length(fit.fitcurve) - 1)
     n = Int(n_obs)
     k_traj = MODEL_NPARAMS[fit.flag]
-    k = if dist == :normal
-        k_traj + 1          # + residual variance
-    elseif dist == :nb1
-        k_traj + 1          # + overdispersion alpha
-    elseif dist == :poisson
-        k_traj
-    else
-        error("Unknown error structure: $dist")
-    end
+    # + residual variance (:normal), alpha (negative binomials), alpha and d
+    # (:nbpow); nothing under :poisson.
+    k = k_traj + _n_dispersion(dist)
 
     (n - k - 1) <= 0 && return Inf
     correction = 2 * k + (2 * k * (k + 1)) / (n - k - 1)
@@ -316,8 +311,8 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          verbose::Bool = true)
     haskey(MODEL_NPARAMS, flag) ||
         error("Unknown model flag: $flag. One of $(sort(collect(keys(MODEL_NPARAMS)))).")
-    dist in (:normal, :poisson, :nb1) ||
-        error("Unknown error structure: $dist. One of :normal, :poisson, :nb1.")
+    dist in ERROR_STRUCTURES ||
+        error("Unknown error structure: $dist. One of $(join(ERROR_STRUCTURES, ", ")).")
 
     n = length(ydata)
     length(timevect) == n ||
@@ -328,7 +323,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
     # A window needs more observations than the model has parameters, and
     # strictly more than k+1 for the AICc correction to exist at all. Catch
     # that here rather than handing back a window full of Inf.
-    k_min = MODEL_NPARAMS[flag] + (dist == :poisson ? 0 : 1)
+    k_min = MODEL_NPARAMS[flag] + _n_dispersion(dist)
     windowsize >= k_min + 3 ||
         error("windowsize = $windowsize is too short for $(MODEL_NAMES[flag]) under " *
               "$dist, which estimates $k_min parameters; need at least $(k_min + 3) " *
@@ -407,7 +402,7 @@ end
 # Accessors
 # ---------------------------------------------------------------------------
 
-const _PARAM_COLS = (:r, :p, :a, :K, :alpha)
+const _PARAM_COLS = (:r, :p, :a, :K, :alpha, :d)
 
 """
     parameter_trajectory(rw; q = (0.025, 0.975))
@@ -456,7 +451,8 @@ function parameter_trajectory(rw::RollingWindowResult; q = (0.025, 0.975))
             p = med[:p], p_lo = lo[:p], p_hi = hi[:p],
             a = med[:a], a_lo = lo[:a], a_hi = hi[:a],
             K = med[:K], K_lo = lo[:K], K_hi = hi[:K],
-            alpha = med[:alpha], alpha_lo = lo[:alpha], alpha_hi = hi[:alpha])
+            alpha = med[:alpha], alpha_lo = lo[:alpha], alpha_hi = hi[:alpha],
+            d = med[:d], d_lo = lo[:d], d_hi = hi[:d])
 end
 
 """

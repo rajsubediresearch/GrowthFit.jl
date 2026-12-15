@@ -61,7 +61,7 @@ export
     # GrowthModels
     growth_rhs!, MODEL_NPARAMS, MODEL_NAMES,
     # FitGrowthModel
-    solve_incidence, negloglik, fit_growth_model, FitResult,
+    solve_incidence, negloglik, fit_growth_model, FitResult, ERROR_STRUCTURES,
     # BootstrapUncertainty
     BootstrapResult, simulate_noisy_curve, run_bootstrap,
     compute_calibration_performance, compute_forecast_performance,

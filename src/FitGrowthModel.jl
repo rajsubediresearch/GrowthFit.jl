@@ -34,7 +34,7 @@ using ADTypes: AutoForwardDiff
 
 using ..GrowthModels: growth_rhs!, MODEL_NPARAMS
 
-export solve_incidence, negloglik, fit_growth_model, FitResult
+export solve_incidence, negloglik, fit_growth_model, FitResult, ERROR_STRUCTURES
 
 """
     solve_incidence(flag, r, p_exp, a, K, I0, timevect; reltol=1e-8, abstol=1e-8)
@@ -95,7 +95,7 @@ function solve_incidence(flag, r, p_exp, a, K, I0, timevect; reltol=1e-8, abstol
 end
 
 """
-    negloglik(yfit, ydata, dist, alpha)
+    negloglik(yfit, ydata, dist, alpha; d = 1.0)
 
 Negative log-likelihood for the fitted incidence `yfit` against observed
 `ydata`, under the chosen error structure:
@@ -106,6 +106,13 @@ Negative log-likelihood for the fitted incidence `yfit` against observed
                      using the log-gamma form (numerically identical to the
                      explicit sum-of-logs loop used in the R/MATLAB code,
                      but vectorized and stable via `loggamma`)
+  dist = :nb2     -- Negative binomial, Var = mean + alpha*mean^2 (since v0.4.0)
+  dist = :nbpow   -- Negative binomial, Var = mean + alpha*mean^d, with the
+                     exponent `d` passed as a keyword (since v0.4.0)
+
+All three negative binomials are the same likelihood with size
+`mean^(2-d)/alpha`; NB1 is `d = 1`. As for Poisson, the data-only
+`log(y!)` term is omitted.
 
 Includes the same numerical sanity guard used in the R fix: rejects
 implausibly-scaled `yfit` (more than 50x the max observed value) up front,
@@ -114,7 +121,8 @@ produce a spuriously "good" NLL under NB1 and mislead the optimizer into a
 flat, unidentifiable region (this was the root cause of the original R/GRM
 bug this whole toolbox redesign is meant to avoid repeating).
 """
-function negloglik(yfit::AbstractVector, ydata::AbstractVector, dist::Symbol, alpha::Real)
+function negloglik(yfit::AbstractVector, ydata::AbstractVector, dist::Symbol, alpha::Real;
+                   d::Real = 1.0)
     if any(!isfinite, yfit)
         return 1e10
     end
@@ -138,6 +146,27 @@ function negloglik(yfit::AbstractVector, ydata::AbstractVector, dist::Symbol, al
                 s += loggamma(y + c * yfit[i]) - loggamma(c * yfit[i])
             end
             s += y * log(alpha) - (y + c * yfit[i]) * log(1 + alpha)
+        end
+        return -s
+    elseif dist == :nb2 || dist == :nbpow
+        dd = dist == :nb2 ? 2.0 : d
+        s = 0.0
+        for i in eachindex(ydata)
+            y = ydata[i]
+            mu = yfit[i]
+            # Var = mu + alpha*mu^dd  <=>  NB size = mu^(2 - dd) / alpha
+            sz = mu^(2 - dd) / alpha
+            if y > 0
+                # loggamma(y + sz) - loggamma(sz). When sz is huge (alpha
+                # near zero, or d < 1 at large counts) the two terms cancel
+                # catastrophically; there the expansion
+                # y*log(sz) + y*(y - 1)/(2*sz) is exact to O(y^3/sz^2), and
+                # the likelihood tends smoothly to Poisson.
+                s += sz > 1e4 * (y + 1) ? y * log(sz) + y * (y - 1) / (2 * sz) :
+                                          loggamma(y + sz) - loggamma(sz)
+                s += y * (log(mu) - log(sz + mu))
+            end
+            s -= sz * log1p(mu / sz)   # = sz * log(sz / (sz + mu)), stably
         end
         return -s
     else
@@ -177,13 +206,33 @@ function _check_rbounds(rb)
 end
 
 """
+    ERROR_STRUCTURES
+
+The error structures `fit_growth_model` accepts:
+`(:normal, :poisson, :nb1, :nb2, :nbpow)`.
+"""
+const ERROR_STRUCTURES = (:normal, :poisson, :nb1, :nb2, :nbpow)
+
+# Parameters an error structure adds to the trajectory parameters, for AICc:
+# the residual variance under :normal, alpha under the negative binomials,
+# and alpha and d under :nbpow.
+function _n_dispersion(dist::Symbol)
+    dist == :poisson && return 0
+    dist == :nbpow && return 2
+    dist in ERROR_STRUCTURES && return 1
+    error("Unknown error structure: $dist")
+end
+
+"""
     FitResult
 
-A fitted growth model. `alpha` depends on `dist`: the NB1 overdispersion
-under `:nb1`; the residual standard deviation `sqrt(SSE / (n - 1 - k))`
+A fitted growth model. `alpha` depends on `dist`: the overdispersion under
+`:nb1`, `:nb2` and `:nbpow`; the residual standard deviation `sqrt(SSE / (n - 1 - k))`
 under `:normal` (NaN when no degrees of freedom remain); 1 under
 `:poisson`. `objective` is the negative log-likelihood (SSE under
 `:normal`) of observations 2 to n; the first is the initial condition.
+`d` is the variance exponent: estimated under `:nbpow`, 2 under `:nb2`,
+1 otherwise.
 """
 struct FitResult
     flag::Symbol
@@ -196,10 +245,12 @@ struct FitResult
     fitcurve::Vector{Float64}
     objective::Float64
     converged::Bool
+    d::Float64
 end
 
 """
     fit_growth_model(flag, timevect, ydata; dist=:nb1, alpha0=1.0,
+                      # dist: :normal, :poisson, :nb1, :nb2 or :nbpow
                       n_restarts=5, Kmax_mult=1000.0, polish=true,
                       rbounds=nothing, start=nothing)
 
@@ -228,7 +279,7 @@ from ever being narrower than before. The other models keep `[1e-4, 20]`.
 
 ## Starting point
 
-`start = (r, p, a, K, alpha)` adds a starting point to the heuristic warm
+`start = (r, p, a, K, alpha[, d])` adds a starting point to the heuristic warm
 start (it does not replace it); values are clamped to the bounds and
 entries the model fixes are ignored. `run_bootstrap` uses it so every
 replicate starts from both the point estimate and the heuristic guess.
@@ -254,6 +305,8 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
                            rbounds=nothing,
                            start=nothing,
                            rng=Random.default_rng())
+    dist in ERROR_STRUCTURES ||
+        error("Unknown error structure: $dist. One of $(join(ERROR_STRUCTURES, ", ")).")
     I0 = ydata[1]
     data_sum = sum(ydata)
     data_max = maximum(ydata)
@@ -275,9 +328,14 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
         :gom  => (lb=[rlb, 1.0, 0.0, 1.0],       ub=[rub, 1.0, 10.0, 1.0]),
     )
     lb4, ub4 = bounds[flag].lb, bounds[flag].ub
-    # alpha bound appended as a 5th dimension (only meaningful for dist=:nb1)
-    lb = vcat(lb4, dist == :nb1 ? 1e-8 : 1.0)
-    ub = vcat(ub4, dist == :nb1 ? 1e3  : 1.0)
+    # 5th coordinate alpha, 6th the variance exponent d. alpha is searched in
+    # [1e-8, 1e4] for all three negative binomials and d in [0.6, 5] under
+    # :nbpow, as in GrowthPredict v1.2.0 (NB1's upper bound was 1e3 through
+    # v0.3.2). Otherwise both are held fixed.
+    isnb = dist in (:nb1, :nb2, :nbpow)
+    dfix = dist == :nb2 ? 2.0 : 1.0
+    lb = vcat(lb4, isnb ? 1e-8 : 1.0, dist == :nbpow ? 0.6 : dfix)
+    ub = vcat(ub4, isnb ? 1e4  : 1.0, dist == :nbpow ? 5.0 : dfix)
 
     # ---- Objective in the model's own units ------------------------------
     # The closure reads z by index rather than destructuring it into r, p_exp,
@@ -292,7 +350,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
         # the model reproduces it by construction: it carries no information
         # about the parameters and is conditioned out of the likelihood
         # (since v0.3.2; GrowthPredict v1.1.2).
-        return negloglik(@view(yfit[2:end]), @view(ydata[2:end]), dist, z[5])
+        return negloglik(@view(yfit[2:end]), @view(ydata[2:end]), dist, z[5]; d = z[6])
     end
 
     # ---- Search coordinates (v0.4.0) --------------------------------------
@@ -312,8 +370,8 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     tub = [logc[j] ? log10(ub[i]) : ub[i] for (j, i) in enumerate(free)]
 
     function to_z(u)
-        z = Vector{eltype(u)}(undef, 5)
-        for i in 1:5
+        z = Vector{eltype(u)}(undef, 6)
+        for i in 1:6
             z[i] = lb[i]
         end
         for (j, i) in enumerate(free)
@@ -327,7 +385,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
                       (tub[j] - tlb[j]), 0.0, 1.0) for (j, i) in enumerate(free)]
     end
 
-    warm = clamp.([max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0], lb, ub)
+    warm = clamp.([max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0, 1.0], lb, ub)
     f_warm = nll_z(warm)
     fscale = (isfinite(f_warm) && 0 < abs(f_warm) < 1e10) ? abs(f_warm) : 1.0
     obj_u(u, _p) = nll_z(to_z(u)) / fscale
@@ -349,8 +407,10 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # flat ridge in K, and replicates started only there stayed on it
     # (Richards, Jalisco, window ending week 24: forecast WIS 483.7 against
     # 148.5 with v0.3.2). The heuristic start reaches the other basin.
-    if start !== nothing && length(start) == 5 && all(isfinite, start)
-        push!(guesses, to_u(clamp.(collect(Float64, start), lb, ub)))
+    if start !== nothing && length(start) in (5, 6) && all(isfinite, start)
+        z_s = length(start) == 6 ? collect(Float64, start) :
+                                   vcat(collect(Float64, start), warm[6])
+        push!(guesses, to_u(clamp.(z_s, lb, ub)))
     end
     for _ in 1:n_restarts
         push!(guesses, rand(rng, m))
@@ -423,10 +483,11 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
         if first_error !== nothing
             @warn "All optimizer attempts failed for flag=$flag. First exception was:" exception=(first_error, catch_backtrace())
         end
-        return FitResult(flag, NaN, NaN, NaN, NaN, I0, alpha0, fill(NaN, length(timevect)), Inf, false)
+        return FitResult(flag, NaN, NaN, NaN, NaN, I0, alpha0, fill(NaN, length(timevect)),
+                         Inf, false, NaN)
     end
 
-    r, p_exp, a, K, alpha = best
+    r, p_exp, a, K, alpha, d = best
     fitcurve = solve_incidence(flag, r, p_exp, a, K, I0, timevect)
     if dist == :normal && fitcurve !== nothing
         # Under least squares `alpha` is not estimated by the optimizer (it is
@@ -441,7 +502,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     end
     return FitResult(flag, r, p_exp, a, K, I0, alpha,
                      fitcurve === nothing ? fill(NaN, length(timevect)) : fitcurve,
-                     best_obj, true)
+                     best_obj, true, d)
 end
 
 end # module

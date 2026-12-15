@@ -4,6 +4,8 @@ using Random
 using Aqua
 using DelimitedFiles
 using Statistics
+using Distributions: NegativeBinomial, logpdf
+import SpecialFunctions
 
 @testset "GrowthFit.jl" begin
 
@@ -176,7 +178,7 @@ using Statistics
                              dist = :normal, M = 10, forecast_horizon = 2)
         @test boot isa BootstrapResult
         @test boot.flag === :lm
-        @test size(boot.params, 2) == 5
+        @test size(boot.params, 2) == 6       # r, p, a, K, alpha, d (v0.4.0)
         @test size(boot.fit_curves, 1) == length(timevect)
         @test size(boot.forecast_curves, 1) == length(timevect) + 2
         @test boot.n_success > 0
@@ -379,6 +381,66 @@ using Statistics
         cal = compute_calibration_performance(b, y[1:n_cal])
         med = [max(median(b.forecast_noisy[t, :]), 0.0) for t in 1:n_cal]
         @test cal.MAE ≈ mean(abs.(y[1:n_cal] .- med))
+    end
+
+    @testset "NB2 and power-variance NB (v0.4.0)" begin
+        # The likelihood is the NB log-pmf without the data-only log(y!) term.
+        mu = [5.0, 40.0, 180.0, 260.0, 90.0, 12.0]
+        y  = [0.0, 52.0, 150.0, 300.0, 71.0, 20.0]
+        full(dist, α, d) = begin
+            dd = dist == :nb2 ? 2.0 : d
+            sum(logpdf(NegativeBinomial(m^(2 - dd) / α, (m^(2 - dd) / α) / (m^(2 - dd) / α + m)), yi)
+                for (m, yi) in zip(mu, y))
+        end
+        lyf = sum(SpecialFunctions.loggamma.(y .+ 1))
+        @test -negloglik(mu, y, :nb2, 0.07) ≈ full(:nb2, 0.07, 2.0) + lyf rtol = 1e-10
+        @test -negloglik(mu, y, :nbpow, 0.4; d = 1.5) ≈ full(:nbpow, 0.4, 1.5) + lyf rtol = 1e-10
+        # NB1 is the d = 1 case of the power form.
+        @test negloglik(mu, y, :nbpow, 0.8; d = 1.0) ≈ negloglik(mu, y, :nb1, 0.8) rtol = 1e-10
+        # Near-zero overdispersion is stable and tends to Poisson.
+        @test negloglik(mu, y, :nbpow, 1e-8; d = 1.3) ≈ negloglik(mu, y, :poisson, 1.0) rtol = 1e-6
+        @test negloglik(mu, y, :nb2, 1e-8) ≈ negloglik(mu, y, :poisson, 1.0) rtol = 1e-6
+        @test isfinite(negloglik(mu, y, :nbpow, 1e4; d = 5.0))
+
+        # Simulated noise has variance mu + alpha*mu^d.
+        rng = Random.Xoshiro(8)
+        z2 = simulate_noisy_curve(fill(200.0, 8001), :nb2, 0.1, rng)[2:end]
+        @test isapprox(var(z2), 200 + 0.1 * 200^2; rtol = 0.1)
+        zp = simulate_noisy_curve(fill(200.0, 8001), :nbpow, 0.5, rng; d = 1.5)[2:end]
+        @test isapprox(var(zp), 200 + 0.5 * 200^1.5; rtol = 0.1)
+        @test isapprox(mean(zp), 200; rtol = 0.03)
+
+        # Fits. :nbpow nests :nb1 (d = 1) and :nb2 (d = 2), so its optimum can
+        # be no worse than either.
+        timevect = collect(1.0:30.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        yy = simulate_noisy_curve(clean, :nb2, 0.05, Random.Xoshiro(9))
+        f1 = fit_growth_model(:lm, timevect, yy; dist = :nb1, rng = Random.Xoshiro(1))
+        f2 = fit_growth_model(:lm, timevect, yy; dist = :nb2, rng = Random.Xoshiro(1))
+        fp = fit_growth_model(:lm, timevect, yy; dist = :nbpow, rng = Random.Xoshiro(1))
+        @test f1.converged && f2.converged && fp.converged
+        @test f1.d == 1.0 && f2.d == 2.0
+        @test 0.6 <= fp.d <= 5.0
+        tol(o) = 1e-6 * abs(o) + 1e-6
+        @test fp.objective <= f1.objective + tol(f1.objective)
+        @test fp.objective <= f2.objective + tol(f2.objective)
+        # AICc charges :nbpow one more parameter than :nb2.
+        k2 = MODEL_NPARAMS[:lm] + 1; kp = k2 + 1; n = length(yy) - 1
+        pen(k) = 2k + 2k * (k + 1) / (n - k - 1)
+        @test compute_aicc(fp, :nbpow) - 2 * fp.objective ≈ pen(kp)
+        @test compute_aicc(f2, :nb2) - 2 * f2.objective ≈ pen(k2)
+
+        # Bootstrap and rolling windows carry d through.
+        b = run_bootstrap(:lm, timevect, yy, fp; dist = :nbpow, M = 8, seed = 3,
+                          forecast_horizon = 2)
+        @test size(b.params, 2) == 6
+        @test all(0.6 - 1e-9 .<= b.params[:, 6]) && all(b.params[:, 6] .<= 5.0 + 1e-9)
+        rw = rolling_windows(:lm, timevect, yy; windowsize = 15, dist = :nb2, M = 4,
+                             n_restarts = 2, windows = 1:2, seed = 4, verbose = false)
+        pt = parameter_trajectory(rw)
+        @test all(pt.d .== 2.0)
+        @test_throws ErrorException fit_growth_model(:lm, timevect, yy; dist = :nb3)
+        @test :nbpow in ERROR_STRUCTURES
     end
 
     @testset "compute_aicc" begin
