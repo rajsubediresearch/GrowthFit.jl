@@ -109,6 +109,16 @@ Error structures: `:normal` (least squares), `:poisson`, `:nb1`
 the appropriate default — counts are almost always overdispersed relative to
 Poisson.
 
+**How fits and scores are defined (since v0.3.2).** The first observation is
+the initial condition, so it is left out of the likelihood and out of the
+AICc count. Under `:normal`, the bootstrap's Gaussian noise uses the fit's
+residual standard deviation, `sqrt(SSE / (n − 1 − k))`, stored as
+`FitResult.alpha`; through v0.3.1 it was fixed at 1, which made least-squares
+intervals far too narrow. MAE and MSE score the issued predictive median (the
+median of the forecasts with observation noise), as GrowthPredict v1.2.0
+does; the noise-free model median is kept as `y_model_median`. WIS and
+coverage are unchanged.
+
 ## Usage
 
 ```julia

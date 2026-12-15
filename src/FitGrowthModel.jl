@@ -170,6 +170,15 @@ function _check_rbounds(rb)
     return (lo, hi)
 end
 
+"""
+    FitResult
+
+A fitted growth model. `alpha` depends on `dist`: the NB1 overdispersion
+under `:nb1`; the residual standard deviation `sqrt(SSE / (n - 1 - k))`
+under `:normal` (NaN when no degrees of freedom remain); 1 under
+`:poisson`. `objective` is the negative log-likelihood (SSE under
+`:normal`) of observations 2 to n; the first is the initial condition.
+"""
 struct FitResult
     flag::Symbol
     r::Float64
@@ -255,7 +264,13 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
         r, p_exp, a, K, alpha = z
         yfit = solve_incidence(flag, r, p_exp, a, K, I0, timevect)
         yfit === nothing && return 1e10
-        return negloglik(yfit, ydata, dist, alpha)
+        # The first observation is the initial condition (I0 = ydata[1]), so
+        # the model reproduces it by construction: it carries no information
+        # about the parameters and is conditioned out of the likelihood.
+        # Through v0.3.1 it was included, which under :nb1 shifted alpha and
+        # counted one observation too many in AICc. Follows GrowthPredict
+        # v1.1.2.
+        return negloglik(@view(yfit[2:end]), @view(ydata[2:end]), dist, alpha)
     end
 
     optf = OptimizationFunction(objective, AutoForwardDiff())
@@ -358,6 +373,17 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
 
     r, p_exp, a, K, alpha = best
     fitcurve = solve_incidence(flag, r, p_exp, a, K, I0, timevect)
+    if dist == :normal && fitcurve !== nothing
+        # Under least squares `alpha` is not estimated by the optimizer (it is
+        # held at 1). Store the residual standard deviation instead, which is
+        # what run_bootstrap uses as the Gaussian noise level. Through v0.3.1
+        # the 1 was used as-is, so bootstrap noise had SD 1 case and :normal
+        # intervals were far too narrow. Denominator: observations after the
+        # first, minus free trajectory parameters (GrowthPredict v1.1.3).
+        df = length(ydata) - 1 - MODEL_NPARAMS[flag]
+        sse = sum(abs2, @view(ydata[2:end]) .- @view(fitcurve[2:end]))
+        alpha = df > 0 ? sqrt(sse / df) : NaN
+    end
     return FitResult(flag, r, p_exp, a, K, I0, alpha,
                      fitcurve === nothing ? fill(NaN, length(timevect)) : fitcurve,
                      best_obj, true)

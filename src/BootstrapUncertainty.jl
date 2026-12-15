@@ -115,6 +115,12 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
                        seed::Union{Nothing,Integer}=nothing,
                        rbounds=nothing,
                        rng=Random.default_rng())
+    if dist == :normal && !(isfinite(point_fit.alpha) && point_fit.alpha >= 0)
+        error("run_bootstrap: under dist=:normal the noise level is the fit's " *
+              "residual SD, which is $(point_fit.alpha). That happens when the " *
+              "series has no residual degrees of freedom (too few points for " *
+              "the model) or the fit failed.")
+    end
     I0 = ydata[1]
     n_cal = length(timevect)
     timevect_forecast = forecast_horizon > 0 ?
@@ -186,16 +192,20 @@ toolboxes' calibration metrics (the `*CS`/`WISC` outputs in
 computeforecastperformance.m / computeWIS.m), so this is available even for
 fit-only runs with no forecasting step.
 
-`result.fit_curves` (clean, no observation noise) provides the median
-prediction; `result.forecast_noisy[1:n_cal, :]` (with observation noise)
-provides the prediction-interval quantiles, same split as the R version.
+MAE and MSE score the issued predictive median: the median of
+`result.forecast_noisy` (trajectories with observation noise), floored at
+zero. Through v0.3.1 they scored the median of the noise-free model
+curves; GrowthPredict v1.2.0 switched so its scores match QuantDiffForecast,
+and this follows. With skewed count noise at low counts the two medians
+differ. WIS and coverage use the same noisy draws as before and are
+unchanged.
 """
 function compute_calibration_performance(result::BootstrapResult, ydata::AbstractVector)
     n_cal = length(ydata)
     fit_cal = result.fit_curves[1:n_cal, :]
     noisy_cal = result.forecast_noisy[1:n_cal, :]
 
-    y_median = [median(filter(isfinite, fit_cal[t, :])) for t in 1:n_cal]
+    y_median = [max(median(filter(isfinite, noisy_cal[t, :])), 0.0) for t in 1:n_cal]
     mae = mean(abs.(ydata .- y_median))
     mse = mean((ydata .- y_median) .^ 2)
 
@@ -262,12 +272,15 @@ function compute_forecast_performance(result::BootstrapResult, ydata_all::Abstra
         t_idx = n_cal + h
         y_true = ydata_all[t_idx]
 
-        pred_col = filter(isfinite, result.forecast_curves[t_idx, :])
-        y_pred = median(pred_col)
+        noisy_col = filter(isfinite, result.forecast_noisy[t_idx, :])
+        # Point forecast = issued predictive median (see
+        # compute_calibration_performance). The noise-free model median is
+        # kept alongside as `y_model_median`.
+        y_pred = max(median(noisy_col), 0.0)
+        y_model = median(filter(isfinite, result.forecast_curves[t_idx, :]))
         mae = abs(y_true - y_pred)
         mse = (y_true - y_pred)^2
 
-        noisy_col = filter(isfinite, result.forecast_noisy[t_idx, :])
         lb = max(quantile(noisy_col, 0.025), 0.0)
         ub = max(quantile(noisy_col, 0.975), 0.0)
         covered = (y_true >= lb) && (y_true <= ub)
@@ -287,7 +300,8 @@ function compute_forecast_performance(result::BootstrapResult, ydata_all::Abstra
         m = quantile(noisy_col, 0.5)
         wis = (1 / (K + 0.5)) * (w0 * abs(y_true - m) + s)
 
-        push!(rows, (horizon_step=h, y_true=y_true, y_pred=y_pred, MAE=mae, MSE=mse,
+        push!(rows, (horizon_step=h, y_true=y_true, y_pred=y_pred,
+                     y_model_median=y_model, MAE=mae, MSE=mse,
                      Coverage_95PI=covered ? 100.0 : 0.0, LB95=lb, UB95=ub, WIS=wis))
     end
     return rows
