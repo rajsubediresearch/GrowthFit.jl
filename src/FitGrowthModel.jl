@@ -71,7 +71,13 @@ function solve_incidence(flag, r, p_exp, a, K, I0, timevect; reltol=1e-8, abstol
     # solve and less on a realistic one.
     sol = try
         with_logger(NullLogger()) do
-            solve(prob, Tsit5(); saveat=timevect, reltol=reltol, abstol=abstol)
+            # maxiters caps the solver's steps. A sensible trajectory over the
+            # series needs a few hundred; extreme trial points (very large r
+            # with small p) make the equation stiff, and at the default cap of
+            # 100,000 each such trial took seconds just to fail. Benchmarked
+            # in v0.4.0: one random restart per bootstrap replicate cost ~4 s.
+            solve(prob, Tsit5(); saveat=timevect, reltol=reltol, abstol=abstol,
+                  maxiters=10_000)
         end
     catch e
         @debug "solve_incidence: ODE solve threw" exception=(e, catch_backtrace())
@@ -195,7 +201,7 @@ end
 """
     fit_growth_model(flag, timevect, ydata; dist=:nb1, alpha0=1.0,
                       n_restarts=5, Kmax_mult=1000.0, polish=true,
-                      rbounds=nothing)
+                      rbounds=nothing, start=nothing)
 
 Fit a single growth model to `ydata` via SLSQP (NLopt) with `n_restarts`
 random restarts (plus one warm start from a simple heuristic guess), keeping
@@ -220,8 +226,20 @@ the fixed cap of 20 used through v0.3.0 could bind on real data. The
 scaling follows GrowthPredict v1.1.0; the floor of 20 keeps the interval
 from ever being narrower than before. The other models keep `[1e-4, 20]`.
 
-Restart points for those three models draw `r` on the log scale, since the
-interval can span several orders of magnitude.
+## Starting point
+
+`start = (r, p, a, K, alpha)` adds a starting point to the heuristic warm
+start (it does not replace it); values are clamped to the bounds and
+entries the model fixes are ignored. `run_bootstrap` uses it so every
+replicate starts from both the point estimate and the heuristic guess.
+
+## Search coordinates
+
+Since v0.4.0 the optimizer works on the unit cube: each estimated parameter
+is mapped onto [0, 1], `r`, `K` and `alpha` on the log scale, and the
+objective is normalised by its magnitude at the warm start. Restart points
+are uniform on the cube, so log-uniform in `r`, `K` and `alpha`. Bounds and
+results are in the model's own units as before.
 
 `rbounds = (lower, upper)` replaces the interval for any model. With GRM,
 `r` can still end on its upper bound when `a` is near zero, because the
@@ -234,6 +252,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
                            n_restarts::Int=5, Kmax_mult::Float64=1000.0,
                            polish::Bool=true,
                            rbounds=nothing,
+                           start=nothing,
                            rng=Random.default_rng())
     I0 = ydata[1]
     data_sum = sum(ydata)
@@ -260,109 +279,145 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     lb = vcat(lb4, dist == :nb1 ? 1e-8 : 1.0)
     ub = vcat(ub4, dist == :nb1 ? 1e3  : 1.0)
 
-    function objective(z, _p)
-        r, p_exp, a, K, alpha = z
-        yfit = solve_incidence(flag, r, p_exp, a, K, I0, timevect)
+    # ---- Objective in the model's own units ------------------------------
+    # The closure reads z by index rather than destructuring it into r, p_exp,
+    # a, K and alpha. Through v0.3.2 it assigned those names, which the
+    # enclosing function also assigns at the end, so Julia shared them between
+    # the two as boxed, untyped variables, and every objective evaluation the
+    # optimizer made paid for that.
+    function nll_z(z)
+        yfit = solve_incidence(flag, z[1], z[2], z[3], z[4], I0, timevect)
         yfit === nothing && return 1e10
         # The first observation is the initial condition (I0 = ydata[1]), so
         # the model reproduces it by construction: it carries no information
-        # about the parameters and is conditioned out of the likelihood.
-        # Through v0.3.1 it was included, which under :nb1 shifted alpha and
-        # counted one observation too many in AICc. Follows GrowthPredict
-        # v1.1.2.
-        return negloglik(@view(yfit[2:end]), @view(ydata[2:end]), dist, alpha)
+        # about the parameters and is conditioned out of the likelihood
+        # (since v0.3.2; GrowthPredict v1.1.2).
+        return negloglik(@view(yfit[2:end]), @view(ydata[2:end]), dist, z[5])
     end
 
-    optf = OptimizationFunction(objective, AutoForwardDiff())
-    best = nothing
-    best_obj = Inf
+    # ---- Search coordinates (v0.4.0) --------------------------------------
+    # The optimizer sees only the estimated coordinates (UB > LB), each mapped
+    # onto [0, 1]: r, K and alpha on the log10 scale, the rest linearly. In
+    # raw units SLSQP's step tolerances are relative to a vector holding K in
+    # the thousands next to p near 1, so it could stop after moving r or p by
+    # far less than their uncertainty; that is the stall diagnosed in v0.2.0.
+    # On the unit cube every coordinate is on the same footing, restarts
+    # explore K on the log scale instead of almost always near its upper
+    # bound, and the objective is divided by its magnitude at the warm start
+    # so it is of order one. Follows GrowthPredict / QuantDiffForecast
+    # (fit_model.m, November 2026).
+    free = findall(ub .> lb)
+    logc = [(i == 1 || i == 4 || i == 5) && lb[i] > 0 for i in free]
+    tlb = [logc[j] ? log10(lb[i]) : lb[i] for (j, i) in enumerate(free)]
+    tub = [logc[j] ? log10(ub[i]) : ub[i] for (j, i) in enumerate(free)]
+
+    function to_z(u)
+        z = Vector{eltype(u)}(undef, 5)
+        for i in 1:5
+            z[i] = lb[i]
+        end
+        for (j, i) in enumerate(free)
+            t = tlb[j] + u[j] * (tub[j] - tlb[j])
+            z[i] = logc[j] ? exp10(t) : t
+        end
+        return z
+    end
+    function to_u(z)
+        return [clamp(((logc[j] ? log10(max(z[i], lb[i])) : z[i]) - tlb[j]) /
+                      (tub[j] - tlb[j]), 0.0, 1.0) for (j, i) in enumerate(free)]
+    end
+
+    warm = clamp.([max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0], lb, ub)
+    f_warm = nll_z(warm)
+    fscale = (isfinite(f_warm) && 0 < abs(f_warm) < 1e10) ? abs(f_warm) : 1.0
+    obj_u(u, _p) = nll_z(to_z(u)) / fscale
+
+    optf = OptimizationFunction(obj_u, AutoForwardDiff())
+    m = length(free)
+    ulb, uub = zeros(m), ones(m)
+    best_u = nothing
+    best_obj = Inf            # in scaled units until the end
     first_error = nothing
 
-    # Warm-start guess + n_restarts random draws within bounds
+    # Warm start + n_restarts points drawn uniformly on the unit cube, which
+    # is log-uniform in r, K and alpha.
     guesses = Vector{Vector{Float64}}()
-    push!(guesses, [max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0])
-    log_r = flag in _P_FREE_MODELS && ub[1] > lb[1]
+    push!(guesses, to_u(warm))
+    # An extra start from the caller (the point estimate, in the bootstrap).
+    # Added rather than substituted: where the fit is poorly determined, e.g.
+    # a window ending just before the peak, the point estimate can sit on a
+    # flat ridge in K, and replicates started only there stayed on it
+    # (Richards, Jalisco, window ending week 24: forecast WIS 483.7 against
+    # 148.5 with v0.3.2). The heuristic start reaches the other basin.
+    if start !== nothing && length(start) == 5 && all(isfinite, start)
+        push!(guesses, to_u(clamp.(collect(Float64, start), lb, ub)))
+    end
     for _ in 1:n_restarts
-        u = rand(rng, length(lb))
-        z = lb .+ u .* (ub .- lb)
-        # With a data-scaled interval, uniform draws would put nearly every
-        # restart at an r far too large to evaluate. Same number of random
-        # draws either way, so the other coordinates are unchanged.
-        log_r && (z[1] = exp(log(lb[1]) + u[1] * (log(ub[1]) - log(lb[1]))))
-        push!(guesses, z)
+        push!(guesses, rand(rng, m))
     end
 
-    for z0 in guesses
-        z0c = clamp.(z0, lb, ub)
-        prob = OptimizationProblem(optf, z0c, nothing; lb=lb, ub=ub)
+    # Nothing to search when every coordinate is fixed (e.g. rbounds with
+    # lower == upper under :poisson for :exp): evaluate the single point.
+    m == 0 && (best_u = Float64[]; best_obj = 0.0)
+    for u0 in (m > 0 ? guesses : Vector{Float64}[])
+        prob = OptimizationProblem(optf, copy(u0), nothing; lb=ulb, ub=uub)
         sol = try
-            solve(prob, NLopt.LD_SLSQP(); maxiters=2000, xtol_rel=1e-8, ftol_rel=1e-10)
-        catch e
-            if first_error === nothing
-                first_error = e
+            # NLopt's per-attempt convergence messages are silenced, as the
+            # ODE solver's are in solve_incidence: a single attempt that stops
+            # early is expected and handled (the best attempt is kept), and a
+            # bootstrap would otherwise print hundreds. A fit where every
+            # attempt fails still warns, below.
+            with_logger(NullLogger()) do
+                solve(prob, NLopt.LD_SLSQP(); maxiters=2000, xtol_rel=1e-8, ftol_rel=1e-10)
             end
+        catch e
+            first_error === nothing && (first_error = e)
             nothing
         end
         if sol !== nothing && isfinite(sol.objective) && sol.objective < best_obj
             best_obj = sol.objective
-            best = sol.u
+            best_u = copy(sol.u)
         end
     end
 
-    # ---- Derivative-free polish (added in v0.2.0) ------------------------
-    # SLSQP's line search fails when the gradient is large relative to the
-    # feasible region: it returns its starting point unchanged while
-    # reporting Success, and extra restarts do not rescue it. Under
-    # dist=:normal on the bundled Jalisco example this produced SSE 783,855,
-    # against 135,363 from the reference MATLAB implementation on the same
-    # problem.
-    #
-    # COBYLA is derivative-free and unaffected. Running it once from the best
-    # point SLSQP found, and keeping whichever objective is lower, recovers
-    # SSE 83,448 there — better than either the Julia or the MATLAB
-    # least-squares fit. It is a no-op wherever SLSQP already converged:
-    # started from the fitted NB1 optimum on the same data, COBYLA returns
-    # the identical point to four significant figures.
-    #
-    # Ruled out as alternative fixes, all of which made things worse:
-    # log-space reparameterization of r and K, narrowing Kmax_mult, and more
-    # restarts. Automatic differentiation is not implicated — ForwardDiff
-    # gradients agree with central differences to ~8 significant digits.
-    #
-    # Cost is one extra solve, roughly 10% of a 10-restart fit.
-    # COBYLA is a local method: it descends from where it is started and
-    # cannot cross between basins. Polishing only the best SLSQP point is
-    # therefore not enough when SLSQP stalled somewhere unhelpful — on the
-    # Jalisco example under :normal that alone takes SSE from 783,855 to
-    # 125,037, an improvement but still short of the 83,448 reachable from
-    # the warm start. So polish from both the best SLSQP result and the
-    # data-informed warm start, and keep the lowest objective of the three.
-    # Cost is two extra solves, roughly 20% of a 10-restart fit.
-    if polish
+    # ---- Derivative-free polish (since v0.2.0) -----------------------------
+    # COBYLA from the best SLSQP point and from the warm start, keeping the
+    # lowest objective. It rescued the raw-unit SLSQP stall under :normal
+    # (Jalisco SSE 783,855 -> 83,440) and is a no-op where SLSQP converged.
+    # With the rescaled coordinates SLSQP should rarely need it; it is kept
+    # for the point fit, and run_bootstrap can skip it for replicates
+    # (`polish_boot`). Pass polish=false to skip it here.
+    if polish && m > 0
         polish_starts = Vector{Vector{Float64}}()
-        best === nothing || push!(polish_starts, copy(best))
-        warm_c = clamp.(guesses[1], lb, ub)
-        if best === nothing || !isapprox(warm_c, best; rtol=1e-8)
-            push!(polish_starts, warm_c)
+        best_u === nothing || push!(polish_starts, copy(best_u))
+        if best_u === nothing || !isapprox(guesses[1], best_u; rtol=1e-8)
+            push!(polish_starts, copy(guesses[1]))
         end
-
-        for z_start in polish_starts
-            prob_polish = OptimizationProblem(optf, copy(z_start), nothing; lb=lb, ub=ub)
+        for u_start in polish_starts
+            prob_polish = OptimizationProblem(optf, u_start, nothing; lb=ulb, ub=uub)
             sol_polish = try
-                solve(prob_polish, NLopt.LN_COBYLA(); maxiters=20_000)
-            catch e
-                if first_error === nothing
-                    first_error = e
+                # Same stopping rule as SLSQP. Without one, COBYLA ran to its
+                # 20,000-evaluation cap on the unit cube, about 10 s per fit.
+                with_logger(NullLogger()) do
+                    solve(prob_polish, NLopt.LN_COBYLA(); maxiters=20_000,
+                          xtol_rel=1e-8, ftol_rel=1e-10)
                 end
+            catch e
+                first_error === nothing && (first_error = e)
                 nothing
             end
             if sol_polish !== nothing && isfinite(sol_polish.objective) &&
                sol_polish.objective < best_obj
                 best_obj = sol_polish.objective
-                best = sol_polish.u
+                best_u = copy(sol_polish.u)
             end
         end
     end
+
+    best = best_u === nothing ? nothing : to_z(best_u)
+    # Report the objective in the model's own units, evaluated afresh at the
+    # returned point so it is exactly the likelihood of that point.
+    best === nothing || (best_obj = nll_z(best))
 
     if best === nothing
         if first_error !== nothing

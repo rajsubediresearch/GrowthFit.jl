@@ -62,7 +62,8 @@ end
 """
     run_bootstrap(flag, timevect, ydata, point_fit; dist=:nb1, M=300,
                   forecast_horizon=0, n_restarts_boot=1, noise_reps=20,
-                  seed=nothing, rbounds=nothing, rng=Random.default_rng())
+                  seed=nothing, rbounds=nothing, polish_boot=false,
+                  rng=Random.default_rng())
 
 Run `M` bootstrap replicates. `point_fit` is a `FitResult` from
 `fit_growth_model` on the original data -- each replicate is warm-started
@@ -71,6 +72,42 @@ SLSQP reliably finds the right basin from a good warm start, so heavy
 multistart per replicate is usually unnecessary overhead -- see project
 history where this was identified as a real speedup opportunity that wasn't
 tested in the R version).
+
+## Search in replicates
+
+Since v0.4.0 each replicate starts from three points: the point estimate,
+the heuristic guess used for the original fit, and one random restart
+(`n_restarts_boot = 1`), with no derivative-free polish (`polish_boot =
+false`).
+
+How these defaults were chosen. On the full Jalisco GRM/NB1 fit, which is
+well determined, starting from the point estimate alone
+(M = 100) all three settings below gave identical 95% intervals for every
+parameter, to four significant figures, at very different cost (timed
+before the ODE step cap, which brought the first setting down to 26 s):
+
+    polish on,  1 random restart per replicate   411 s
+    polish off, 1 random restart per replicate   400 s
+    polish off, no random restart                2.2 s
+
+Starting from the point estimate alone was not enough in a poorly
+determined rolling window (Richards, window ending just before the peak),
+where replicates stayed on a flat ridge in K; the heuristic start fixes
+most of that. Around the peak, GRM's forecast scores still depend on how
+hard each replicate searches along that ridge: over 12 rolling windows its
+mean forecast WIS was 106.7 with no random restart and 98.0 with three
+restarts plus polish (all other windows identical). Scored on each
+replicate's own data, one random restart missed the best fit in 1 of 100
+replicates, against 4 of 100 with none, at about three times the cost of
+none and far below v0.3.2's. Set `n_restarts_boot = 3, polish_boot = true`
+for the most thorough search.
+
+Raise either for a series where you suspect replicates land in a different
+basin from the point fit.
+
+`polish_boot` is passed to each replicate's `fit_growth_model` as `polish`.
+Replicates start from the point fit, so the derivative-free polish rarely
+changes them, and skipping it makes the bootstrap markedly faster.
 
 ## Bounds on `r`
 
@@ -114,6 +151,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
                        forecast_horizon::Int=0, n_restarts_boot::Int=1, noise_reps::Int=20,
                        seed::Union{Nothing,Integer}=nothing,
                        rbounds=nothing,
+                       polish_boot::Bool=false,
                        rng=Random.default_rng())
     if dist == :normal && !(isfinite(point_fit.alpha) && point_fit.alpha >= 0)
         error("run_bootstrap: under dist=:normal the noise level is the fit's " *
@@ -141,6 +179,12 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     # @threads happens to chunk the loop.
     master = seed === nothing ? rand(rng, UInt64) : UInt64(seed)
     rb = rbounds === nothing ? default_rbounds(flag, timevect, ydata) : rbounds
+    # Every replicate starts from both the point estimate (where a
+    # well-determined replicate's optimum lies) and the heuristic guess
+    # (which reaches the other basin when the fit is poorly determined).
+    # Through v0.3.2 replicates used only the heuristic guess plus a random
+    # restart, despite the docstring.
+    start0 = [point_fit.r, point_fit.p_exp, point_fit.a, point_fit.K, point_fit.alpha]
     rngs = [Random.Xoshiro(hash((master, j))) for j in 1:M]
 
     Threads.@threads for j in 1:M
@@ -149,7 +193,9 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
 
         best = fit_growth_model(flag, timevect, boot_data;
                                 dist=dist, alpha0=point_fit.alpha,
-                                n_restarts=n_restarts_boot, rbounds=rb, rng=rng_j)
+                                n_restarts=n_restarts_boot, rbounds=rb,
+                                start=start0,
+                                polish=polish_boot, rng=rng_j)
 
         # Fallback to the point estimate if this replicate failed to converge,
         # so one bad replicate doesn't propagate NaNs through the whole matrix

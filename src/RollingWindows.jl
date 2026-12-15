@@ -269,7 +269,7 @@ forecast_skill_by_step(rw)      # one row per window x horizon step
 `windowsize`, `forecast_horizon`, `windows`, `dist`, `M` and `seed` as
 above. `alpha0`, `n_restarts`, `Kmax_mult` and `polish` are passed through
 to `fit_growth_model`; `n_restarts_boot` and `noise_reps` to
-`run_bootstrap`; `rbounds` to both. Left as `nothing`, each window gets
+`run_bootstrap`, together with `polish_boot`; `rbounds` to both. Left as `nothing`, each window gets
 the interval `default_rbounds` computes from its own observations. `verbose = true` prints one line per window as it finishes,
 which a long run needs -- pass `false` for silence.
 
@@ -310,6 +310,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          Kmax_mult::Float64 = 1000.0,
                          polish::Bool = true,
                          rbounds = nothing,
+                         polish_boot::Bool = false,
                          seed::Union{Nothing,Integer} = nothing,
                          rng = Random.default_rng(),
                          verbose::Bool = true)
@@ -369,6 +370,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                              forecast_horizon = forecast_horizon,
                              n_restarts_boot = n_restarts_boot,
                              noise_reps = noise_reps, rbounds = rbounds,
+                             polish_boot = polish_boot,
                              seed = hash((master, i, :boot)))
 
         cal = compute_calibration_performance(boot, yw)
