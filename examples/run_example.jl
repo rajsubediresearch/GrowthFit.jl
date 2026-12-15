@@ -95,6 +95,11 @@ end
 println("Best fit: r=$(round(point_fit.r,digits=4))  p=$(round(point_fit.p_exp,digits=4))  ",
         "a=$(round(point_fit.a,digits=4))  K=$(round(point_fit.K,digits=1))  ",
         "alpha=$(round(point_fit.alpha,digits=4))")
+# Since v0.4.0: estimated parameters that ended on their search bound.
+if !isempty(point_fit.at_lower) || !isempty(point_fit.at_upper)
+    println("  Note: on a search bound -- lower: ", point_fit.at_lower,
+            "  upper: ", point_fit.at_upper)
+end
 
 # =============================================================================
 # 3. Bootstrap uncertainty
@@ -180,6 +185,14 @@ if fc_perf !== nothing
                 "MAE=$(round(row.MAE,digits=2)) WIS=$(round(row.WIS,digits=2)) ",
                 "95%PI=[$(round(row.LB95,digits=1)),$(round(row.UB95,digits=1))] covered=$(row.Coverage_95PI==100.0)")
     end
+    # Since v0.4.0 every step is also scored for a flat "nothing changes"
+    # baseline (last observation, with uncertainty from its past errors).
+    println("  against the flat baseline:")
+    for row in fc_perf
+        println("  step $(row.horizon_step): model WIS=$(round(row.WIS,digits=2))  ",
+                "baseline WIS=$(round(row.WIS_baseline,digits=2))  ",
+                "(baseline predicts $(round(row.y_pred_baseline,digits=1)))")
+    end
 else
     println("Forecast performance not computed (forecast_horizon=0 or insufficient held-out data).")
 end
@@ -190,10 +203,12 @@ end
 # unconditionally, which is wrong under :normal, where point_fit.objective is
 # the sum of squared errors rather than an NLL. Poisson and NB1 values are
 # unchanged.
-n_obs = length(ydata) - 1   # the first observation is the initial condition (v0.3.2)
-# +1 for alpha under NB1, or for the residual variance under normal
-n_params = GrowthModels.MODEL_NPARAMS[flag] + (dist == :poisson ? 0 : 1)
-aicc = compute_aicc(point_fit, dist; n_obs = n_obs)
+# compute_aicc works out n and k itself: n excludes the first observation
+# when the initial value is fixed at it, and k counts the dispersion
+# parameters of the error structure and an estimated initial value.
+n_params = GrowthModels.MODEL_NPARAMS[flag] + GrowthFit.FitGrowthModel._n_dispersion(dist) +
+           (point_fit.I0_fixed ? 0 : 1)
+aicc = compute_aicc(point_fit, dist)
 aicc_df = DataFrame(model = [model_str], dist = [string(dist)], AICc = [aicc],
                     numparams = [n_params], nll = [point_fit.objective])
 aicc_path = joinpath("output", "$(run_tag)_AICc.csv")

@@ -12,6 +12,43 @@ gradient descent, data-scaled bounds on the carrying capacity `K`, and a
 sanity guard on implausibly-scaled trajectories under negative-binomial
 error.
 
+## What's new in 0.4.0
+
+**Much faster.** The optimizer now searches in rescaled coordinates (every
+estimated parameter mapped onto [0, 1], `r`, `K` and `alpha` on the log
+scale), the ODE solver gives up on pathological trial points after 10,000
+steps instead of 100,000, and bootstrap replicates start from the point
+estimate. On the bundled Jalisco series a 300-replicate GRM bootstrap takes
+seconds, and the test suite runs in under a minute. Point fits are unchanged:
+the Jalisco GRM/NB1 fit reaches the same optimum to every printed digit.
+
+**Two more error structures.** `:nb2` (variance `μ + α·μ²`) and `:nbpow`
+(variance `μ + α·μ^d`, with `d` estimated in [0.6, 5]), as in GrowthPredict.
+On Jalisco, `:nbpow` puts `d` at 1.05 and does not improve AICc on `:nb1`,
+while `:nb2` is clearly worse (ΔAICc 15) and also shifts the growth
+parameters (`p` 0.83 → 0.60). The variance assumption is not just about
+interval width.
+
+**Estimating the initial value.** `fix_I0 = false` estimates the curve's
+starting value instead of fixing it at the first observation, which then
+counts as data. On Jalisco, whose first week has 1 case followed by 18 and
+26, pinning the curve to that week inflates `r` (0.82 against 0.45 when the
+start is estimated).
+
+**A baseline to beat.** Every forecast is now scored against a flat
+"nothing changes" baseline with uncertainty from its own past errors
+(`baseline_forecast`, from GrowthPredict and the COVID-19 Forecast Hub).
+`skill_vs_baseline(rw)` reports, per horizon, the model's WIS relative to
+the baseline both as a ratio of means and as a typical per-window ratio.
+Report both: on Jalisco, GLM's ratio of means is 1.1–1.5 (worse than the
+baseline, driven by a few weeks around the peak), while its typical ratio
+is 0.65–0.99 (better in most weeks, by 35% at four weeks ahead).
+
+**Bound flags.** `FitResult.at_lower` / `at_upper` list estimated parameters
+that ended on their search bound, `bound_shares(boot)` gives the share of
+bootstrap replicates that did, and rolling windows report them per window.
+An estimate on a bound was not located by the data; see Known limitations.
+
 ## Installation
 
 Make a folder for your analysis, open a terminal **in that folder**, and start
@@ -104,8 +141,9 @@ time label was used, which mattered for windows starting after week 0).
 Note that GLM here is the Generalized *Logistic* Model, not the generalized
 linear model of `GLM.jl`.
 
-Error structures: `:normal` (least squares), `:poisson`, `:nb1`
-(negative binomial with `Var = μ + α·μ`). For epidemic case counts `:nb1` is
+Error structures: `:normal` (least squares), `:poisson`, and three negative
+binomials: `:nb1` (`Var = μ + α·μ`), `:nb2` (`Var = μ + α·μ²`) and `:nbpow`
+(`Var = μ + α·μ^d`, `d` estimated). For epidemic case counts `:nb1` is
 the appropriate default — counts are almost always overdispersed relative to
 Poisson.
 
@@ -267,10 +305,14 @@ actually used is stored in `rw.seed`.
 
 ## API
 
-**Fitting** — `fit_growth_model`, `solve_incidence`, `negloglik`, `FitResult`
+**Fitting** — `fit_growth_model`, `solve_incidence`, `negloglik`, `FitResult`,
+`ERROR_STRUCTURES`
 
 **Uncertainty** — `run_bootstrap`, `simulate_noisy_curve`, `BootstrapResult`,
-`compute_calibration_performance`, `compute_forecast_performance`
+`compute_calibration_performance`, `compute_forecast_performance`,
+`bound_shares`
+
+**Baseline** — `baseline_forecast`, `skill_vs_baseline`
 
 **Rolling windows** — `rolling_windows`, `RollingWindowResult`, `WindowFit`,
 `parameter_trajectory`, `skill_trajectory`, `forecast_skill_by_step`
@@ -292,7 +334,14 @@ shape of the data. Above that, treat individual parameter estimates with
 caution even when the fit looks good — and remember the diagnostic describes
 the surface near your fit, not everywhere.
 
-**`fit_growth_model` has no `seed` argument.** See Reproducibility above.
+**`fit_growth_model` has no `seed` argument.** Pass `rng = Xoshiro(n)` to pin
+its random restarts; see Reproducibility above.
+
+**The bound on an estimated initial value can bind.** With `fix_I0 = false`
+the start is searched in `[max(1, 0.2·y₁), 5·max(1, y₁)]`, as in
+GrowthPredict. When the first observation is unusually small this caps the
+estimate: on Jalisco (`y₁ = 1`) it lands at exactly 5 and is flagged in
+`at_upper`. The parameters of such a fit are not the unconstrained optimum.
 
 **Bounds on the growth rate.** For GGM, GLM and GRM, `r` is searched up to
 `10 × max(cases)` per time step (at least 20), because with `p < 1` it scales
