@@ -44,7 +44,7 @@ export WindowFit, RollingWindowResult, rolling_windows, compute_aicc,
 # ---------------------------------------------------------------------------
 
 """
-    compute_aicc(fit, dist; n_obs = length(fit.fitcurve))
+    compute_aicc(fit, dist; n_obs = length(fit.fitcurve) - 1)
 
 Small-sample-corrected Akaike information criterion for a single
 `FitResult`, matching `getAICc()` in the R/MATLAB toolboxes:
@@ -76,6 +76,9 @@ every model's AICc on the same data by the same amount, so model rankings
 and AICc differences are unaffected -- but the absolute number is not a
 textbook AICc and should not be compared with one computed elsewhere.
 
+`n` defaults to the number of observations after the first: the first is
+the initial condition and is conditioned out of the fit (since v0.3.2).
+
 Returns `Inf` for a non-converged fit, and for a window too short to apply
 the correction at all (`n <= k + 1`), so a model that cannot be scored
 sorts last rather than silently winning.
@@ -85,7 +88,7 @@ negative-log-likelihood branch unconditionally, which overstates AICc under
 `dist = :normal`. Use this function instead.
 """
 function compute_aicc(fit::FitResult, dist::Symbol;
-                      n_obs::Integer = length(fit.fitcurve))
+                      n_obs::Integer = length(fit.fitcurve) - 1)
     n = Int(n_obs)
     k_traj = MODEL_NPARAMS[fit.flag]
     k = if dist == :normal
@@ -325,9 +328,10 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
     # strictly more than k+1 for the AICc correction to exist at all. Catch
     # that here rather than handing back a window full of Inf.
     k_min = MODEL_NPARAMS[flag] + (dist == :poisson ? 0 : 1)
-    windowsize >= k_min + 2 ||
+    windowsize >= k_min + 3 ||
         error("windowsize = $windowsize is too short for $(MODEL_NAMES[flag]) under " *
-              "$dist, which estimates $k_min parameters; need at least $(k_min + 2).")
+              "$dist, which estimates $k_min parameters; need at least $(k_min + 3) " *
+              "(the first observation is the initial condition).")
     windowsize <= n ||
         error("windowsize = $windowsize exceeds the $n observations available.")
 
@@ -368,7 +372,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                              seed = hash((master, i, :boot)))
 
         cal = compute_calibration_performance(boot, yw)
-        aicc = compute_aicc(fit, dist; n_obs = windowsize)
+        aicc = compute_aicc(fit, dist; n_obs = windowsize - 1)
 
         # Score only the horizon steps that were actually observed. Checking
         # here rather than letting compute_forecast_performance refuse keeps

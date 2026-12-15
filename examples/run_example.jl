@@ -190,7 +190,7 @@ end
 # unconditionally, which is wrong under :normal, where point_fit.objective is
 # the sum of squared errors rather than an NLL. Poisson and NB1 values are
 # unchanged.
-n_obs = length(ydata)
+n_obs = length(ydata) - 1   # the first observation is the initial condition (v0.3.2)
 # +1 for alpha under NB1, or for the residual variance under normal
 n_params = GrowthModels.MODEL_NPARAMS[flag] + (dist == :poisson ? 0 : 1)
 aicc = compute_aicc(point_fit, dist; n_obs = n_obs)

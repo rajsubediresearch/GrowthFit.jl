@@ -3,6 +3,7 @@ using Test
 using Random
 using Aqua
 using DelimitedFiles
+using Statistics
 
 @testset "GrowthFit.jl" begin
 
@@ -319,6 +320,67 @@ using DelimitedFiles
         end
     end
 
+    @testset "first observation conditioned out (v0.3.2)" begin
+        timevect = collect(1.0:20.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        y = simulate_noisy_curve(clean, :nb1, 0.5, Random.Xoshiro(11))
+        for dist in (:nb1, :poisson, :normal)
+            f = fit_growth_model(:lm, timevect, y; dist = dist, n_restarts = 3,
+                                 rng = Random.Xoshiro(2))
+            a = dist == :nb1 ? f.alpha : 1.0
+            # The stored objective is the likelihood of observations 2..n only.
+            @test f.objective ≈ negloglik(f.fitcurve[2:end], y[2:end], dist, a) rtol = 1e-8
+        end
+    end
+
+    @testset "least-squares residual SD drives bootstrap noise (v0.3.2)" begin
+        # Through v0.3.1, dist=:normal bootstrapped with noise of SD 1 case
+        # whatever the data, because alpha is held at 1 in the optimizer.
+        timevect = collect(1.0:30.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        rng = Random.Xoshiro(21)
+        y = vcat(clean[1], max.(clean[2:end] .+ 20 .* randn(rng, 29), 0.0))
+
+        f = fit_growth_model(:lm, timevect, y; dist = :normal, n_restarts = 5,
+                             rng = Random.Xoshiro(3))
+        k = MODEL_NPARAMS[:lm]
+        sd = sqrt(sum(abs2, y[2:end] .- f.fitcurve[2:end]) / (length(y) - 1 - k))
+        @test f.alpha ≈ sd rtol = 1e-10
+        @test 10 < f.alpha < 35              # generated with SD 20
+
+        b = run_bootstrap(:lm, timevect, y, f; dist = :normal, M = 30,
+                          forecast_horizon = 2, seed = 4)
+        # Near the peak the predictive spread must reflect SD ~20, not 1.
+        tpk = argmax(clean)
+        @test std(b.forecast_noisy[tpk, :]) > 0.5 * f.alpha
+
+        # No residual degrees of freedom -> NaN, and the bootstrap refuses it.
+        f3 = fit_growth_model(:lm, timevect[1:3], y[1:3]; dist = :normal, n_restarts = 1)
+        @test isnan(f3.alpha)
+        @test_throws ErrorException run_bootstrap(:lm, timevect[1:3], y[1:3], f3;
+                                                  dist = :normal, M = 2)
+    end
+
+    @testset "point forecast is the predictive median (v0.3.2)" begin
+        timevect = collect(1.0:25.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        y = simulate_noisy_curve(clean, :nb1, 0.5, Random.Xoshiro(5))
+        n_cal = 20
+        f = fit_growth_model(:lm, timevect[1:n_cal], y[1:n_cal]; dist = :nb1, n_restarts = 3)
+        b = run_bootstrap(:lm, timevect[1:n_cal], y[1:n_cal], f; dist = :nb1, M = 20,
+                          forecast_horizon = 3, seed = 6)
+        fc = compute_forecast_performance(b, y, n_cal, 3)
+        for row in fc
+            t = n_cal + row.horizon_step
+            @test row.y_pred ≈ max(median(b.forecast_noisy[t, :]), 0.0)
+            @test row.y_model_median ≈ median(b.forecast_curves[t, :])
+            @test row.MAE ≈ abs(row.y_true - row.y_pred)
+        end
+        cal = compute_calibration_performance(b, y[1:n_cal])
+        med = [max(median(b.forecast_noisy[t, :]), 0.0) for t in 1:n_cal]
+        @test cal.MAE ≈ mean(abs.(y[1:n_cal] .- med))
+    end
+
     @testset "compute_aicc" begin
         # Noisy rather than noiseless: a fit to its own generating curve can
         # drive SSE to within rounding of zero, where the least-squares AICc
@@ -331,8 +393,9 @@ using DelimitedFiles
         for dist in (:normal, :poisson, :nb1)
             res = fit_growth_model(:lm, timevect, ydata; dist = dist, n_restarts = 2)
             @test isfinite(compute_aicc(res, dist))
-            # n_obs defaults to the length of the fitted curve.
-            @test compute_aicc(res, dist) == compute_aicc(res, dist; n_obs = n)
+            # n_obs defaults to the observations after the first, which is
+            # the initial condition and conditioned out (v0.3.2).
+            @test compute_aicc(res, dist) == compute_aicc(res, dist; n_obs = n - 1)
         end
 
         res = fit_growth_model(:lm, timevect, ydata; dist = :nb1, n_restarts = 2)
