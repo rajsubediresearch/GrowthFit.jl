@@ -495,6 +495,60 @@ import SpecialFunctions
         @test haskey(parameter_trajectory(rw), :I0)
     end
 
+    @testset "flat baseline forecast (v0.4.0)" begin
+        # A series rising by exactly 1 a week: the last value is the forecast,
+        # every one-step error of "last value" is +1, and with both signs the
+        # distribution is symmetric about the last value.
+        y = collect(1.0:20.0)
+        b = baseline_forecast(y, 3)
+        @test b.level == 20.0 && all(b.point .== 20.0)
+        @test b.n_errors == [19, 18, 17]
+        @test !any(b.borrowed)
+        @test size(b.samples) == (3, 200)
+        @test median(b.samples[1, :]) ≈ 20.0
+        @test minimum(b.samples[1, :]) ≈ 19.0 && maximum(b.samples[1, :]) ≈ 21.0
+        @test minimum(b.samples[2, :]) ≈ 18.0 && maximum(b.samples[2, :]) ≈ 22.0
+        # Window of 3: level is the mean of the last three.
+        @test baseline_forecast(y, 1; window = 3).level ≈ 19.0
+        # Fewer than 5 errors at a horizon: borrow the longest shorter one.
+        b8 = baseline_forecast(collect(1.0:8.0), 4)
+        @test b8.n_errors[3] == 5 && b8.borrowed[4] && b8.n_errors[4] == 5
+        # None long enough: point forecast only.
+        b4 = baseline_forecast([3.0, 5.0, 4.0, 6.0], 2)
+        @test all(isnan, b4.samples) && b4.point == [6.0, 6.0]
+        # Never negative.
+        @test all(>=(0), baseline_forecast([50.0, 30.0, 10.0, 2.0, 1.0, 0.0, 0.0], 1).samples)
+        @test_throws ErrorException baseline_forecast(y, 0)
+
+        # Scored alongside the model, from the calibration data only.
+        timevect = collect(1.0:25.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        yy = simulate_noisy_curve(clean, :nb1, 0.5, Random.Xoshiro(5))
+        f = fit_growth_model(:lm, timevect[1:20], yy[1:20]; dist = :nb1, n_restarts = 2)
+        bt = run_bootstrap(:lm, timevect[1:20], yy[1:20], f; dist = :nb1, M = 10,
+                           forecast_horizon = 3, seed = 2)
+        fc = compute_forecast_performance(bt, yy, 20, 3)
+        for row in fc
+            @test row.y_pred_baseline == yy[20]
+            @test row.MAE_baseline ≈ abs(row.y_true - yy[20])
+            @test isfinite(row.WIS_baseline) && row.WIS_baseline >= 0
+        end
+
+        # Rolling windows: per-window and per-horizon comparisons.
+        rw = rolling_windows(:lm, timevect, yy; windowsize = 15, forecast_horizon = 2,
+                             dist = :nb1, M = 6, n_restarts = 2, windows = 1:4, seed = 3,
+                             verbose = false)
+        st = skill_trajectory(rw)
+        @test all(isfinite, st.WIS_fc_baseline)
+        @test st.rWIS_fc ≈ st.WIS_fc ./ st.WIS_fc_baseline
+        sb = skill_vs_baseline(rw)
+        @test sb.horizon_step == [1, 2]
+        @test all(sb.n_windows .== 4)
+        @test all(sb.share_better .>= 0) && all(sb.share_better .<= 1)
+        fs = forecast_skill_by_step(rw)
+        @test sb.rel_WIS[1] ≈ sum(fs.WIS[fs.horizon_step .== 1]) / sum(fs.WIS_baseline[fs.horizon_step .== 1])
+    end
+
     @testset "compute_aicc" begin
         # Noisy rather than noiseless: a fit to its own generating curve can
         # drive SSE to within rounding of zero, where the least-squares AICc

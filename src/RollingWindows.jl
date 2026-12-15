@@ -37,7 +37,8 @@ using ..BootstrapUncertainty: BootstrapResult, run_bootstrap,
                               compute_forecast_performance
 
 export WindowFit, RollingWindowResult, rolling_windows, compute_aicc,
-       parameter_trajectory, skill_trajectory, forecast_skill_by_step
+       parameter_trajectory, skill_trajectory, forecast_skill_by_step,
+       skill_vs_baseline
 
 # ---------------------------------------------------------------------------
 # AICc
@@ -311,6 +312,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          rbounds = nothing,
                          polish_boot::Bool = false,
                          fix_I0::Bool = true,
+                         baseline_window::Integer = 1,
                          seed::Union{Nothing,Integer} = nothing,
                          rng = Random.default_rng(),
                          verbose::Bool = true)
@@ -384,7 +386,8 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
         n_avail = n - last(idx)
         h_score = min(forecast_horizon, n_avail)
         fc = h_score > 0 ?
-            compute_forecast_performance(boot, yv[i:end], windowsize, h_score) : nothing
+            compute_forecast_performance(boot, yv[i:end], windowsize, h_score;
+                                         baseline_window = baseline_window) : nothing
 
         fits[slot] = WindowFit(i, idx, tw[1], tw[end], fit, boot, aicc, cal, fc)
 
@@ -494,6 +497,7 @@ function skill_trajectory(rw::RollingWindowResult)
 
     MAE_fc = fill(NaN, nw); MSE_fc = fill(NaN, nw)
     COV_fc = fill(NaN, nw); WIS_fc = fill(NaN, nw)
+    MAE_bl = fill(NaN, nw); WIS_bl = fill(NaN, nw)
     steps  = zeros(Int, nw)
     for (s, w) in enumerate(rw.windows)
         rows = w.forecast
@@ -503,6 +507,8 @@ function skill_trajectory(rw::RollingWindowResult)
         MSE_fc[s] = mean(row.MSE for row in rows)
         COV_fc[s] = mean(row.Coverage_95PI for row in rows)
         WIS_fc[s] = mean(row.WIS for row in rows)
+        MAE_bl[s] = mean(row.MAE_baseline for row in rows)
+        WIS_bl[s] = mean(row.WIS_baseline for row in rows)
     end
 
     return (window = window, t_start = t_start, t_end = t_end,
@@ -511,6 +517,8 @@ function skill_trajectory(rw::RollingWindowResult)
             Coverage95PI_cal = COV_cal, WIS_cal = WIS_cal,
             MAE_fc = MAE_fc, MSE_fc = MSE_fc,
             Coverage95PI_fc = COV_fc, WIS_fc = WIS_fc,
+            MAE_fc_baseline = MAE_bl, WIS_fc_baseline = WIS_bl,
+            rWIS_fc = WIS_fc ./ WIS_bl,
             steps_scored = steps)
 end
 
@@ -541,6 +549,7 @@ function forecast_skill_by_step(rw::RollingWindowResult)
     y_true = Float64[]; y_pred = Float64[]
     MAE = Float64[]; MSE = Float64[]; COV = Float64[]
     LB95 = Float64[]; UB95 = Float64[]; WIS = Float64[]
+    MAE_b = Float64[]; COV_b = Float64[]; WIS_b = Float64[]
 
     for w in rw.windows
         rows = w.forecast
@@ -557,13 +566,57 @@ function forecast_skill_by_step(rw::RollingWindowResult)
             push!(LB95, Float64(row.LB95))
             push!(UB95, Float64(row.UB95))
             push!(WIS, Float64(row.WIS))
+            push!(MAE_b, Float64(row.MAE_baseline))
+            push!(COV_b, Float64(row.Coverage_95PI_baseline))
+            push!(WIS_b, Float64(row.WIS_baseline))
         end
     end
 
     return (window = window, t_end = t_end, horizon_step = horizon_step,
             y_true = y_true, y_pred = y_pred,
             MAE = MAE, MSE = MSE, Coverage_95PI = COV,
-            LB95 = LB95, UB95 = UB95, WIS = WIS)
+            LB95 = LB95, UB95 = UB95, WIS = WIS,
+            MAE_baseline = MAE_b, Coverage_95PI_baseline = COV_b, WIS_baseline = WIS_b)
+end
+
+"""
+    skill_vs_baseline(rw)
+
+The model's forecast skill relative to the flat baseline, one row per
+horizon step, over the windows where both could be scored (GrowthPredict's
+`forecastSummaryByHorizon`). Below 1 means the model beat "nothing changes".
+
+Columns: `horizon_step`, `n_windows`, `WIS` and `WIS_baseline` (means),
+`rel_WIS` (ratio of the means), `rel_WIS_typical` (geometric mean of the
+per-window ratios, less driven by a few large windows), `share_better`
+(fraction of windows where the model's WIS was lower), `MAE`,
+`MAE_baseline` and `rel_MAE` (ratio of the means).
+"""
+function skill_vs_baseline(rw::RollingWindowResult)
+    t = forecast_skill_by_step(rw)
+    hs = sort(unique(t.horizon_step))
+    nh = length(hs)
+    n_windows = zeros(Int, nh)
+    WISm = fill(NaN, nh); WISb = fill(NaN, nh); relW = fill(NaN, nh)
+    relWg = fill(NaN, nh); better = fill(NaN, nh)
+    MAEm = fill(NaN, nh); MAEb = fill(NaN, nh); relM = fill(NaN, nh)
+    for (k, h) in enumerate(hs)
+        sel = (t.horizon_step .== h) .& isfinite.(t.WIS) .& isfinite.(t.WIS_baseline)
+        n_windows[k] = count(sel)
+        n_windows[k] == 0 && continue
+        wm, wb = t.WIS[sel], t.WIS_baseline[sel]
+        WISm[k], WISb[k] = mean(wm), mean(wb)
+        relW[k] = sum(wm) / sum(wb)
+        pos = (wm .> 0) .& (wb .> 0)
+        any(pos) && (relWg[k] = exp(mean(log.(wm[pos] ./ wb[pos]))))
+        better[k] = mean(wm .< wb)
+        mm, mb = t.MAE[sel], t.MAE_baseline[sel]
+        MAEm[k], MAEb[k] = mean(mm), mean(mb)
+        relM[k] = sum(mb) > 0 ? sum(mm) / sum(mb) : NaN
+    end
+    return (horizon_step = hs, n_windows = n_windows, WIS = WISm, WIS_baseline = WISb,
+            rel_WIS = relW, rel_WIS_typical = relWg, share_better = better,
+            MAE = MAEm, MAE_baseline = MAEb, rel_MAE = relM)
 end
 
 end # module

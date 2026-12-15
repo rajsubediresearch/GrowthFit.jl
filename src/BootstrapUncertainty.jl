@@ -15,7 +15,8 @@ using Random, Distributions, Statistics
 using ..FitGrowthModel: solve_incidence, fit_growth_model, FitResult, default_rbounds
 
 export BootstrapResult, simulate_noisy_curve, run_bootstrap,
-       compute_calibration_performance, compute_forecast_performance
+       compute_calibration_performance, compute_forecast_performance,
+       baseline_forecast
 
 """
     simulate_noisy_curve(mean_curve, dist, alpha, rng; d = 1.0, draw_first = false)
@@ -306,12 +307,104 @@ function compute_calibration_performance(result::BootstrapResult, ydata::Abstrac
     return (MAE=mae, MSE=mse, Coverage95PI=coverage, WIS=wis)
 end
 
+# Weighted interval score of observation `y` against a predictive sample, with
+# the eleven alpha levels of computeWIS.m (as everywhere in this package).
+const _WIS_ALPHAS = vcat(0.02, 0.05, collect(0.1:0.1:0.9))
+function _wis(y::Real, draws::AbstractVector)
+    s = 0.0
+    for a in _WIS_ALPHAS
+        l = max(quantile(draws, a / 2), 0.0)
+        u = max(quantile(draws, 1 - a / 2), 0.0)
+        s += (a / 2) * ((u - l) + (2 / a) * (l - y) * (y < l) + (2 / a) * (y - u) * (y > u))
+    end
+    return (0.5 * abs(y - quantile(draws, 0.5)) + s) / (length(_WIS_ALPHAS) + 0.5)
+end
+
+# Quantiles of a sorted vector by MATLAB's rule (k-th value at probability
+# (k - 0.5)/n, linear in between), so baseline samples match GrowthPredict.
+function _matlab_quantile(x::AbstractVector, p::AbstractVector)
+    n = length(x)
+    pos = clamp.(p .* n .+ 0.5, 1, n)
+    lo = floor.(Int, pos)
+    hi = min.(lo .+ 1, n)
+    w = pos .- lo
+    return x[lo] .* (1 .- w) .+ x[hi] .* w
+end
+
 """
-    compute_forecast_performance(result, ydata_all, n_cal, forecast_horizon)
+    baseline_forecast(ydata, horizon; window = 1, n_samples = 200)
+
+Flat baseline forecast with empirical uncertainty: the reference a model
+forecast should beat. Ported from GrowthPredict's `baselineForecast.m`
+(itself from SubEpiPredict), with the same numbers.
+
+  * Point forecast: the mean of the last `window` observations (by default
+    the last observation), the same at every horizon.
+  * Uncertainty at horizon h: the same rule applied at every earlier time t
+    of the series, with error `y[t+h] - mean(y[t-window+1:t])`. The
+    predictive distribution is the point forecast plus these errors *and
+    their negatives*, so its median stays at the point forecast (as in the
+    COVID-19 Forecast Hub baseline) rather than projecting the epidemic's
+    rise so far. Values below 0 are set to 0. With fewer than 5 errors at a
+    horizon, the errors of the longest shorter horizon that has 5 are used
+    (`borrowed`); if none has, the samples are NaN and only point scores
+    exist.
+
+Returns `(level, point, samples, n_errors, borrowed, window)`, where
+`samples` is `horizon x n_samples`: evenly spaced quantiles of each
+horizon's distribution. No random numbers are drawn.
+"""
+function baseline_forecast(ydata::AbstractVector, horizon::Integer;
+                           window::Integer = 1, n_samples::Integer = 200)
+    (!isempty(ydata) && all(isfinite, ydata)) ||
+        error("baseline_forecast: the series must be non-empty and finite.")
+    horizon >= 1 || error("baseline_forecast: horizon must be >= 1, got $horizon.")
+    window >= 1 || error("baseline_forecast: window must be >= 1, got $window.")
+    n_samples >= 1 || error("baseline_forecast: n_samples must be >= 1, got $n_samples.")
+
+    y = Float64.(collect(ydata))
+    n = length(y)
+    w = min(window, n)
+    level = mean(@view y[n-w+1:n])
+    c = cumsum(vcat(0.0, y))
+    lev = (c[w+1:n+1] .- c[1:n-w+1]) ./ w      # lev[k]: mean ending at t = w + k - 1
+
+    samples = fill(NaN, horizon, n_samples)
+    n_errors = zeros(Int, horizon)
+    borrowed = falses(horizon)
+    probs = ((1:n_samples) .- 0.5) ./ n_samples
+    lastgood = Float64[]
+    for h in 1:horizon
+        norig = n - h - w + 1                     # origins t = w, ..., n - h
+        e = norig >= 1 ? y[w+h:n] .- lev[1:norig] : Float64[]
+        n_errors[h] = length(e)
+        if length(e) >= 5
+            lastgood = e
+        elseif !isempty(lastgood)
+            e = lastgood
+            borrowed[h] = true
+            n_errors[h] = length(e)
+        else
+            continue                              # uncertainty undefined here
+        end
+        both = sort(vcat(e, -e))
+        samples[h, :] = max.(level .+ _matlab_quantile(both, probs), 0.0)
+    end
+    return (level = level, point = fill(level, horizon), samples = samples,
+            n_errors = n_errors, borrowed = borrowed, window = w)
+end
+
+"""
+    compute_forecast_performance(result, ydata_all, n_cal, forecast_horizon;
+                                 baseline_window = 1)
 
 Forecast-period performance metrics, ONE ROW PER FORECAST STEP (matches the
 R/MATLAB toolboxes' MAEFS/MSEFS/PIFS/WISFS -- per-horizon-step granularity,
-not a single collapsed number). Requires `ydata_all` (the full observed
+not a single collapsed number), each alongside the same scores for the flat
+baseline (`baseline_forecast` on `ydata_all[1:n_cal]`, with
+`baseline_window`): `y_pred_baseline`, `MAE_baseline`,
+`Coverage_95PI_baseline`, `WIS_baseline` (NaN where the baseline's
+uncertainty is undefined). Requires `ydata_all` (the full observed
 series, including the held-out weeks beyond the calibration window) to have
 at least `n_cal + forecast_horizon` entries; returns `nothing` with a
 warning if it doesn't, mirroring the R version's length check.
@@ -324,7 +417,8 @@ no forecast-performance CSV was ever generated, independent of how short
 the horizon was.
 """
 function compute_forecast_performance(result::BootstrapResult, ydata_all::AbstractVector,
-                                      n_cal::Int, forecast_horizon::Int)
+                                      n_cal::Int, forecast_horizon::Int;
+                                      baseline_window::Integer = 1)
     if forecast_horizon <= 0
         return nothing
     end
@@ -335,6 +429,8 @@ function compute_forecast_performance(result::BootstrapResult, ydata_all::Abstra
         return nothing
     end
 
+    bl = baseline_forecast(@view(ydata_all[1:n_cal]), forecast_horizon;
+                           window = baseline_window)
     rows = NamedTuple[]
     for h in 1:forecast_horizon
         t_idx = n_cal + h
@@ -368,9 +464,24 @@ function compute_forecast_performance(result::BootstrapResult, ydata_all::Abstra
         m = quantile(noisy_col, 0.5)
         wis = (1 / (K + 0.5)) * (w0 * abs(y_true - m) + s)
 
+        # The flat baseline, scored the same way on the same observation.
+        yb = bl.point[h]
+        bs = @view bl.samples[h, :]
+        if all(isfinite, bs)
+            lb_b = max(quantile(bs, 0.025), 0.0)
+            ub_b = max(quantile(bs, 0.975), 0.0)
+            cov_b = (lb_b <= y_true <= ub_b) ? 100.0 : 0.0
+            wis_b = _wis(y_true, bs)
+        else
+            cov_b = NaN
+            wis_b = NaN
+        end
+
         push!(rows, (horizon_step=h, y_true=y_true, y_pred=y_pred,
                      y_model_median=y_model, MAE=mae, MSE=mse,
-                     Coverage_95PI=covered ? 100.0 : 0.0, LB95=lb, UB95=ub, WIS=wis))
+                     Coverage_95PI=covered ? 100.0 : 0.0, LB95=lb, UB95=ub, WIS=wis,
+                     y_pred_baseline=yb, MAE_baseline=abs(y_true - yb),
+                     Coverage_95PI_baseline=cov_b, WIS_baseline=wis_b))
     end
     return rows
 end
