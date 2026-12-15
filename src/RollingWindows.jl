@@ -31,20 +31,21 @@ module RollingWindows
 using Random, Statistics
 
 using ..GrowthModels: MODEL_NPARAMS, MODEL_NAMES
-using ..FitGrowthModel: FitResult, fit_growth_model
+using ..FitGrowthModel: FitResult, fit_growth_model, ERROR_STRUCTURES, _n_dispersion
 using ..BootstrapUncertainty: BootstrapResult, run_bootstrap,
                               compute_calibration_performance,
                               compute_forecast_performance
 
 export WindowFit, RollingWindowResult, rolling_windows, compute_aicc,
-       parameter_trajectory, skill_trajectory, forecast_skill_by_step
+       parameter_trajectory, skill_trajectory, forecast_skill_by_step,
+       skill_vs_baseline
 
 # ---------------------------------------------------------------------------
 # AICc
 # ---------------------------------------------------------------------------
 
 """
-    compute_aicc(fit, dist; n_obs = length(fit.fitcurve) - 1)
+    compute_aicc(fit, dist; n_obs = length(fit.fitcurve) - fit.I0_fixed)
 
 Small-sample-corrected Akaike information criterion for a single
 `FitResult`, matching `getAICc()` in the R/MATLAB toolboxes:
@@ -52,14 +53,15 @@ Small-sample-corrected Akaike information criterion for a single
     AICc = -2*logL + 2k + 2k(k+1)/(n - k - 1)
 
 `k` counts the model's free trajectory parameters plus one for any estimated
-dispersion: `+1` for `alpha` under `:nb1`, `+1` for the residual variance
-under `:normal`, nothing extra under `:poisson` (whose variance is fixed to
-the mean).
+dispersion: `+1` for `alpha` under `:nb1` and `:nb2`, `+2` for `alpha` and
+`d` under `:nbpow`, `+1` for the residual variance under `:normal`, nothing
+extra under `:poisson` (whose variance is fixed to the mean).
 
 The two likelihood branches differ because `FitResult.objective` is not the
 same quantity under every error structure:
 
-  * `:poisson`, `:nb1` -- the objective *is* the negative log-likelihood, so
+  * `:poisson` and the negative binomials -- the objective *is* the negative
+    log-likelihood, so
     `-2logL = 2 * objective`.
   * `:normal` -- the objective is the residual sum of squares. The Gaussian
     log-likelihood concentrated over its unknown variance gives
@@ -76,8 +78,10 @@ every model's AICc on the same data by the same amount, so model rankings
 and AICc differences are unaffected -- but the absolute number is not a
 textbook AICc and should not be compared with one computed elsewhere.
 
-`n` defaults to the number of observations after the first: the first is
-the initial condition and is conditioned out of the fit (since v0.3.2).
+`n` defaults to the observations in the likelihood: all but the first when
+the initial value is fixed at it (conditioned out, since v0.3.2), all of
+them when it is estimated (`fix_I0 = false`), in which case `k` also counts
+the initial value.
 
 Returns `Inf` for a non-converged fit, and for a window too short to apply
 the correction at all (`n <= k + 1`), so a model that cannot be scored
@@ -88,18 +92,13 @@ negative-log-likelihood branch unconditionally, which overstates AICc under
 `dist = :normal`. Use this function instead.
 """
 function compute_aicc(fit::FitResult, dist::Symbol;
-                      n_obs::Integer = length(fit.fitcurve) - 1)
+                      n_obs::Integer = length(fit.fitcurve) - fit.I0_fixed)
     n = Int(n_obs)
     k_traj = MODEL_NPARAMS[fit.flag]
-    k = if dist == :normal
-        k_traj + 1          # + residual variance
-    elseif dist == :nb1
-        k_traj + 1          # + overdispersion alpha
-    elseif dist == :poisson
-        k_traj
-    else
-        error("Unknown error structure: $dist")
-    end
+    # + residual variance (:normal), alpha (negative binomials), alpha and d
+    # (:nbpow); nothing under :poisson.
+    # An estimated initial value is one more fitted parameter.
+    k = k_traj + _n_dispersion(dist) + (fit.I0_fixed ? 0 : 1)
 
     (n - k - 1) <= 0 && return Inf
     correction = 2 * k + (2 * k * (k + 1)) / (n - k - 1)
@@ -225,6 +224,11 @@ function Base.show(io::IO, ::MIME"text/plain", rw::RollingWindowResult)
               " over ", length(scored), " scored window",
               length(scored) == 1 ? "" : "s")
     end
+    nb = count(w -> !isempty(w.fit.at_lower) || !isempty(w.fit.at_upper), rw.windows)
+    if nb > 0
+        print(io, "\n  bounds: ", nb, " of ", nw, " window fits ended with a parameter ",
+              "on its search bound (see skill_trajectory(rw).bounds_hit)")
+    end
 end
 
 Base.show(io::IO, rw::RollingWindowResult) =
@@ -269,7 +273,8 @@ forecast_skill_by_step(rw)      # one row per window x horizon step
 `windowsize`, `forecast_horizon`, `windows`, `dist`, `M` and `seed` as
 above. `alpha0`, `n_restarts`, `Kmax_mult` and `polish` are passed through
 to `fit_growth_model`; `n_restarts_boot` and `noise_reps` to
-`run_bootstrap`; `rbounds` to both. Left as `nothing`, each window gets
+`run_bootstrap`, together with `polish_boot`; `rbounds` to both; `fix_I0`
+to `fit_growth_model`, and the bootstrap follows the point fit. Left as `nothing`, each window gets
 the interval `default_rbounds` computes from its own observations. `verbose = true` prints one line per window as it finishes,
 which a long run needs -- pass `false` for silence.
 
@@ -310,13 +315,16 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          Kmax_mult::Float64 = 1000.0,
                          polish::Bool = true,
                          rbounds = nothing,
+                         polish_boot::Bool = false,
+                         fix_I0::Bool = true,
+                         baseline_window::Integer = 1,
                          seed::Union{Nothing,Integer} = nothing,
                          rng = Random.default_rng(),
                          verbose::Bool = true)
     haskey(MODEL_NPARAMS, flag) ||
         error("Unknown model flag: $flag. One of $(sort(collect(keys(MODEL_NPARAMS)))).")
-    dist in (:normal, :poisson, :nb1) ||
-        error("Unknown error structure: $dist. One of :normal, :poisson, :nb1.")
+    dist in ERROR_STRUCTURES ||
+        error("Unknown error structure: $dist. One of $(join(ERROR_STRUCTURES, ", ")).")
 
     n = length(ydata)
     length(timevect) == n ||
@@ -327,11 +335,11 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
     # A window needs more observations than the model has parameters, and
     # strictly more than k+1 for the AICc correction to exist at all. Catch
     # that here rather than handing back a window full of Inf.
-    k_min = MODEL_NPARAMS[flag] + (dist == :poisson ? 0 : 1)
-    windowsize >= k_min + 3 ||
+    k_min = MODEL_NPARAMS[flag] + _n_dispersion(dist) + (fix_I0 ? 0 : 1)
+    need = k_min + (fix_I0 ? 3 : 2)     # n in the likelihood must exceed k + 1
+    windowsize >= need ||
         error("windowsize = $windowsize is too short for $(MODEL_NAMES[flag]) under " *
-              "$dist, which estimates $k_min parameters; need at least $(k_min + 3) " *
-              "(the first observation is the initial condition).")
+              "$dist, which estimates $k_min parameters; need at least $need.")
     windowsize <= n ||
         error("windowsize = $windowsize exceeds the $n observations available.")
 
@@ -361,7 +369,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
         fit = fit_growth_model(flag, tw, yw;
                                dist = dist, alpha0 = alpha0,
                                n_restarts = n_restarts, Kmax_mult = Kmax_mult,
-                               polish = polish, rbounds = rbounds,
+                               polish = polish, rbounds = rbounds, fix_I0 = fix_I0,
                                rng = Random.Xoshiro(hash((master, i, :fit))))
 
         boot = run_bootstrap(flag, tw, yw, fit;
@@ -369,10 +377,11 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                              forecast_horizon = forecast_horizon,
                              n_restarts_boot = n_restarts_boot,
                              noise_reps = noise_reps, rbounds = rbounds,
+                             polish_boot = polish_boot,
                              seed = hash((master, i, :boot)))
 
         cal = compute_calibration_performance(boot, yw)
-        aicc = compute_aicc(fit, dist; n_obs = windowsize - 1)
+        aicc = compute_aicc(fit, dist)
 
         # Score only the horizon steps that were actually observed. Checking
         # here rather than letting compute_forecast_performance refuse keeps
@@ -382,7 +391,8 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
         n_avail = n - last(idx)
         h_score = min(forecast_horizon, n_avail)
         fc = h_score > 0 ?
-            compute_forecast_performance(boot, yv[i:end], windowsize, h_score) : nothing
+            compute_forecast_performance(boot, yv[i:end], windowsize, h_score;
+                                         baseline_window = baseline_window) : nothing
 
         fits[slot] = WindowFit(i, idx, tw[1], tw[end], fit, boot, aicc, cal, fc)
 
@@ -405,7 +415,11 @@ end
 # Accessors
 # ---------------------------------------------------------------------------
 
-const _PARAM_COLS = (:r, :p, :a, :K, :alpha)
+# e.g. "r_upper, alpha_lower"; "" when nothing is on a bound.
+_bounds_text(f) = join(vcat([string(p, "_lower") for p in f.at_lower],
+                           [string(p, "_upper") for p in f.at_upper]), ", ")
+
+const _PARAM_COLS = (:r, :p, :a, :K, :alpha, :d, :I0)
 
 """
     parameter_trajectory(rw; q = (0.025, 0.975))
@@ -454,7 +468,9 @@ function parameter_trajectory(rw::RollingWindowResult; q = (0.025, 0.975))
             p = med[:p], p_lo = lo[:p], p_hi = hi[:p],
             a = med[:a], a_lo = lo[:a], a_hi = hi[:a],
             K = med[:K], K_lo = lo[:K], K_hi = hi[:K],
-            alpha = med[:alpha], alpha_lo = lo[:alpha], alpha_hi = hi[:alpha])
+            alpha = med[:alpha], alpha_lo = lo[:alpha], alpha_hi = hi[:alpha],
+            d = med[:d], d_lo = lo[:d], d_hi = hi[:d],
+            I0 = med[:I0], I0_lo = lo[:I0], I0_hi = hi[:I0])
 end
 
 """
@@ -490,6 +506,7 @@ function skill_trajectory(rw::RollingWindowResult)
 
     MAE_fc = fill(NaN, nw); MSE_fc = fill(NaN, nw)
     COV_fc = fill(NaN, nw); WIS_fc = fill(NaN, nw)
+    MAE_bl = fill(NaN, nw); WIS_bl = fill(NaN, nw)
     steps  = zeros(Int, nw)
     for (s, w) in enumerate(rw.windows)
         rows = w.forecast
@@ -499,6 +516,8 @@ function skill_trajectory(rw::RollingWindowResult)
         MSE_fc[s] = mean(row.MSE for row in rows)
         COV_fc[s] = mean(row.Coverage_95PI for row in rows)
         WIS_fc[s] = mean(row.WIS for row in rows)
+        MAE_bl[s] = mean(row.MAE_baseline for row in rows)
+        WIS_bl[s] = mean(row.WIS_baseline for row in rows)
     end
 
     return (window = window, t_start = t_start, t_end = t_end,
@@ -507,7 +526,10 @@ function skill_trajectory(rw::RollingWindowResult)
             Coverage95PI_cal = COV_cal, WIS_cal = WIS_cal,
             MAE_fc = MAE_fc, MSE_fc = MSE_fc,
             Coverage95PI_fc = COV_fc, WIS_fc = WIS_fc,
-            steps_scored = steps)
+            MAE_fc_baseline = MAE_bl, WIS_fc_baseline = WIS_bl,
+            rWIS_fc = WIS_fc ./ WIS_bl,
+            steps_scored = steps,
+            bounds_hit = [_bounds_text(w.fit) for w in rw.windows])
 end
 
 """
@@ -537,6 +559,7 @@ function forecast_skill_by_step(rw::RollingWindowResult)
     y_true = Float64[]; y_pred = Float64[]
     MAE = Float64[]; MSE = Float64[]; COV = Float64[]
     LB95 = Float64[]; UB95 = Float64[]; WIS = Float64[]
+    MAE_b = Float64[]; COV_b = Float64[]; WIS_b = Float64[]
 
     for w in rw.windows
         rows = w.forecast
@@ -553,13 +576,57 @@ function forecast_skill_by_step(rw::RollingWindowResult)
             push!(LB95, Float64(row.LB95))
             push!(UB95, Float64(row.UB95))
             push!(WIS, Float64(row.WIS))
+            push!(MAE_b, Float64(row.MAE_baseline))
+            push!(COV_b, Float64(row.Coverage_95PI_baseline))
+            push!(WIS_b, Float64(row.WIS_baseline))
         end
     end
 
     return (window = window, t_end = t_end, horizon_step = horizon_step,
             y_true = y_true, y_pred = y_pred,
             MAE = MAE, MSE = MSE, Coverage_95PI = COV,
-            LB95 = LB95, UB95 = UB95, WIS = WIS)
+            LB95 = LB95, UB95 = UB95, WIS = WIS,
+            MAE_baseline = MAE_b, Coverage_95PI_baseline = COV_b, WIS_baseline = WIS_b)
+end
+
+"""
+    skill_vs_baseline(rw)
+
+The model's forecast skill relative to the flat baseline, one row per
+horizon step, over the windows where both could be scored (GrowthPredict's
+`forecastSummaryByHorizon`). Below 1 means the model beat "nothing changes".
+
+Columns: `horizon_step`, `n_windows`, `WIS` and `WIS_baseline` (means),
+`rel_WIS` (ratio of the means), `rel_WIS_typical` (geometric mean of the
+per-window ratios, less driven by a few large windows), `share_better`
+(fraction of windows where the model's WIS was lower), `MAE`,
+`MAE_baseline` and `rel_MAE` (ratio of the means).
+"""
+function skill_vs_baseline(rw::RollingWindowResult)
+    t = forecast_skill_by_step(rw)
+    hs = sort(unique(t.horizon_step))
+    nh = length(hs)
+    n_windows = zeros(Int, nh)
+    WISm = fill(NaN, nh); WISb = fill(NaN, nh); relW = fill(NaN, nh)
+    relWg = fill(NaN, nh); better = fill(NaN, nh)
+    MAEm = fill(NaN, nh); MAEb = fill(NaN, nh); relM = fill(NaN, nh)
+    for (k, h) in enumerate(hs)
+        sel = (t.horizon_step .== h) .& isfinite.(t.WIS) .& isfinite.(t.WIS_baseline)
+        n_windows[k] = count(sel)
+        n_windows[k] == 0 && continue
+        wm, wb = t.WIS[sel], t.WIS_baseline[sel]
+        WISm[k], WISb[k] = mean(wm), mean(wb)
+        relW[k] = sum(wm) / sum(wb)
+        pos = (wm .> 0) .& (wb .> 0)
+        any(pos) && (relWg[k] = exp(mean(log.(wm[pos] ./ wb[pos]))))
+        better[k] = mean(wm .< wb)
+        mm, mb = t.MAE[sel], t.MAE_baseline[sel]
+        MAEm[k], MAEb[k] = mean(mm), mean(mb)
+        relM[k] = sum(mb) > 0 ? sum(mm) / sum(mb) : NaN
+    end
+    return (horizon_step = hs, n_windows = n_windows, WIS = WISm, WIS_baseline = WISb,
+            rel_WIS = relW, rel_WIS_typical = relWg, share_better = better,
+            MAE = MAEm, MAE_baseline = MAEb, rel_MAE = relM)
 end
 
 end # module

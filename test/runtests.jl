@@ -4,6 +4,8 @@ using Random
 using Aqua
 using DelimitedFiles
 using Statistics
+using Distributions: NegativeBinomial, logpdf
+import SpecialFunctions
 
 @testset "GrowthFit.jl" begin
 
@@ -176,7 +178,7 @@ using Statistics
                              dist = :normal, M = 10, forecast_horizon = 2)
         @test boot isa BootstrapResult
         @test boot.flag === :lm
-        @test size(boot.params, 2) == 5
+        @test size(boot.params, 2) == 7       # r, p, a, K, alpha, d, I0 (v0.4.0)
         @test size(boot.fit_curves, 1) == length(timevect)
         @test size(boot.forecast_curves, 1) == length(timevect) + 2
         @test boot.n_success > 0
@@ -379,6 +381,219 @@ using Statistics
         cal = compute_calibration_performance(b, y[1:n_cal])
         med = [max(median(b.forecast_noisy[t, :]), 0.0) for t in 1:n_cal]
         @test cal.MAE ≈ mean(abs.(y[1:n_cal] .- med))
+    end
+
+    @testset "NB2 and power-variance NB (v0.4.0)" begin
+        # The likelihood is the NB log-pmf without the data-only log(y!) term.
+        mu = [5.0, 40.0, 180.0, 260.0, 90.0, 12.0]
+        y  = [0.0, 52.0, 150.0, 300.0, 71.0, 20.0]
+        full(dist, α, d) = begin
+            dd = dist == :nb2 ? 2.0 : d
+            sum(logpdf(NegativeBinomial(m^(2 - dd) / α, (m^(2 - dd) / α) / (m^(2 - dd) / α + m)), yi)
+                for (m, yi) in zip(mu, y))
+        end
+        lyf = sum(SpecialFunctions.loggamma.(y .+ 1))
+        @test -negloglik(mu, y, :nb2, 0.07) ≈ full(:nb2, 0.07, 2.0) + lyf rtol = 1e-10
+        @test -negloglik(mu, y, :nbpow, 0.4; d = 1.5) ≈ full(:nbpow, 0.4, 1.5) + lyf rtol = 1e-10
+        # NB1 is the d = 1 case of the power form.
+        @test negloglik(mu, y, :nbpow, 0.8; d = 1.0) ≈ negloglik(mu, y, :nb1, 0.8) rtol = 1e-10
+        # Near-zero overdispersion is stable and tends to Poisson.
+        @test negloglik(mu, y, :nbpow, 1e-8; d = 1.3) ≈ negloglik(mu, y, :poisson, 1.0) rtol = 1e-6
+        @test negloglik(mu, y, :nb2, 1e-8) ≈ negloglik(mu, y, :poisson, 1.0) rtol = 1e-6
+        @test isfinite(negloglik(mu, y, :nbpow, 1e4; d = 5.0))
+
+        # Simulated noise has variance mu + alpha*mu^d.
+        rng = Random.Xoshiro(8)
+        z2 = simulate_noisy_curve(fill(200.0, 8001), :nb2, 0.1, rng)[2:end]
+        @test isapprox(var(z2), 200 + 0.1 * 200^2; rtol = 0.1)
+        zp = simulate_noisy_curve(fill(200.0, 8001), :nbpow, 0.5, rng; d = 1.5)[2:end]
+        @test isapprox(var(zp), 200 + 0.5 * 200^1.5; rtol = 0.1)
+        @test isapprox(mean(zp), 200; rtol = 0.03)
+
+        # Fits. :nbpow nests :nb1 (d = 1) and :nb2 (d = 2), so its optimum can
+        # be no worse than either.
+        timevect = collect(1.0:30.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        yy = simulate_noisy_curve(clean, :nb2, 0.05, Random.Xoshiro(9))
+        f1 = fit_growth_model(:lm, timevect, yy; dist = :nb1, rng = Random.Xoshiro(1))
+        f2 = fit_growth_model(:lm, timevect, yy; dist = :nb2, rng = Random.Xoshiro(1))
+        fp = fit_growth_model(:lm, timevect, yy; dist = :nbpow, rng = Random.Xoshiro(1))
+        @test f1.converged && f2.converged && fp.converged
+        @test f1.d == 1.0 && f2.d == 2.0
+        @test 0.6 <= fp.d <= 5.0
+        tol(o) = 1e-6 * abs(o) + 1e-6
+        @test fp.objective <= f1.objective + tol(f1.objective)
+        @test fp.objective <= f2.objective + tol(f2.objective)
+        # AICc charges :nbpow one more parameter than :nb2.
+        k2 = MODEL_NPARAMS[:lm] + 1; kp = k2 + 1; n = length(yy) - 1
+        pen(k) = 2k + 2k * (k + 1) / (n - k - 1)
+        @test compute_aicc(fp, :nbpow) - 2 * fp.objective ≈ pen(kp)
+        @test compute_aicc(f2, :nb2) - 2 * f2.objective ≈ pen(k2)
+
+        # Bootstrap and rolling windows carry d through.
+        b = run_bootstrap(:lm, timevect, yy, fp; dist = :nbpow, M = 8, seed = 3,
+                          forecast_horizon = 2)
+        @test size(b.params, 2) == 7
+        @test all(0.6 - 1e-9 .<= b.params[:, 6]) && all(b.params[:, 6] .<= 5.0 + 1e-9)
+        rw = rolling_windows(:lm, timevect, yy; windowsize = 15, dist = :nb2, M = 4,
+                             n_restarts = 2, windows = 1:2, seed = 4, verbose = false)
+        pt = parameter_trajectory(rw)
+        @test all(pt.d .== 2.0)
+        @test_throws ErrorException fit_growth_model(:lm, timevect, yy; dist = :nb3)
+        @test :nbpow in ERROR_STRUCTURES
+    end
+
+    @testset "estimated initial value (v0.4.0)" begin
+        # A clean LM curve starting from 5 cases, with the first observation
+        # recorded as 12. Fixed, the fit must start from 12. Estimated, the 12
+        # is part of the likelihood and pulls the estimate up a little (5.7 on
+        # this series): the MLE balances one point against the 24 that follow
+        # a curve starting at 5, so it lands near 5 and far from 12.
+        timevect = collect(1.0:25.0)
+        y = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        y[1] = 12.0
+        ff = fit_growth_model(:lm, timevect, y; dist = :poisson, rng = Random.Xoshiro(1))
+        fe = fit_growth_model(:lm, timevect, y; dist = :poisson, fix_I0 = false,
+                              rng = Random.Xoshiro(1))
+        @test ff.I0_fixed && !fe.I0_fixed
+        @test ff.I0 == 12.0
+        @test 4.5 < fe.I0 < 7.0
+        @test isapprox(fe.r, 0.35; rtol = 0.05)
+        # Search interval for I0: [max(1, 0.2*y1), 5*max(1, y1)].
+        @test max(1.0, 0.2 * 12) - 1e-9 <= fe.I0 <= 60.0 + 1e-9
+
+        # Estimated, the first observation is in the likelihood.
+        @test fe.objective ≈ negloglik(fe.fitcurve, y, :poisson, 1.0) rtol = 1e-8
+        @test ff.objective ≈ negloglik(ff.fitcurve[2:end], y[2:end], :poisson, 1.0) rtol = 1e-8
+
+        # AICc: n counts every observation and k the extra parameter.
+        n = length(y); k = MODEL_NPARAMS[:lm] + 1
+        @test compute_aicc(fe, :poisson) ≈ 2 * fe.objective + 2k + 2k * (k + 1) / (n - k - 1)
+
+        # Least squares: residual SD over all observations, one more parameter.
+        yn = y .+ 3 .* randn(Random.Xoshiro(2), length(y))
+        fn = fit_growth_model(:lm, timevect, yn; dist = :normal, fix_I0 = false,
+                              rng = Random.Xoshiro(3))
+        @test fn.alpha ≈ sqrt(sum(abs2, yn .- fn.fitcurve) / (n - MODEL_NPARAMS[:lm] - 1)) rtol = 1e-10
+
+        # The bootstrap resamples and re-estimates I0; with it fixed, it stays put.
+        be = run_bootstrap(:lm, timevect, y, fe; dist = :poisson, M = 12, seed = 5)
+        bf = run_bootstrap(:lm, timevect, y, ff; dist = :poisson, M = 12, seed = 5)
+        @test length(unique(be.params[:, 7])) > 1
+        @test all(bf.params[:, 7] .== 12.0)
+        c1 = simulate_noisy_curve(fill(50.0, 4), :poisson, 1.0, Random.Xoshiro(1))
+        @test c1[1] == 50.0
+        draws = [simulate_noisy_curve(fill(50.0, 4), :poisson, 1.0, Random.Xoshiro(s);
+                                      draw_first = true)[1] for s in 1:20]
+        @test length(unique(draws)) > 1
+
+        # Rolling windows pass it through and report it.
+        rw = rolling_windows(:lm, timevect, y; windowsize = 12, dist = :poisson, M = 4,
+                             n_restarts = 2, windows = 1:2, seed = 6, verbose = false,
+                             fix_I0 = false)
+        @test all(!w.fit.I0_fixed for w in rw)
+        @test haskey(parameter_trajectory(rw), :I0)
+    end
+
+    @testset "flat baseline forecast (v0.4.0)" begin
+        # A series rising by exactly 1 a week: the last value is the forecast,
+        # every one-step error of "last value" is +1, and with both signs the
+        # distribution is symmetric about the last value.
+        y = collect(1.0:20.0)
+        b = baseline_forecast(y, 3)
+        @test b.level == 20.0 && all(b.point .== 20.0)
+        @test b.n_errors == [19, 18, 17]
+        @test !any(b.borrowed)
+        @test size(b.samples) == (3, 200)
+        @test median(b.samples[1, :]) ≈ 20.0
+        @test minimum(b.samples[1, :]) ≈ 19.0 && maximum(b.samples[1, :]) ≈ 21.0
+        @test minimum(b.samples[2, :]) ≈ 18.0 && maximum(b.samples[2, :]) ≈ 22.0
+        # Window of 3: level is the mean of the last three.
+        @test baseline_forecast(y, 1; window = 3).level ≈ 19.0
+        # Fewer than 5 errors at a horizon: borrow the longest shorter one.
+        b8 = baseline_forecast(collect(1.0:8.0), 4)
+        @test b8.n_errors[3] == 5 && b8.borrowed[4] && b8.n_errors[4] == 5
+        # None long enough: point forecast only.
+        b4 = baseline_forecast([3.0, 5.0, 4.0, 6.0], 2)
+        @test all(isnan, b4.samples) && b4.point == [6.0, 6.0]
+        # Never negative.
+        @test all(>=(0), baseline_forecast([50.0, 30.0, 10.0, 2.0, 1.0, 0.0, 0.0], 1).samples)
+        @test_throws ErrorException baseline_forecast(y, 0)
+
+        # Scored alongside the model, from the calibration data only.
+        timevect = collect(1.0:25.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        yy = simulate_noisy_curve(clean, :nb1, 0.5, Random.Xoshiro(5))
+        f = fit_growth_model(:lm, timevect[1:20], yy[1:20]; dist = :nb1, n_restarts = 2)
+        bt = run_bootstrap(:lm, timevect[1:20], yy[1:20], f; dist = :nb1, M = 10,
+                           forecast_horizon = 3, seed = 2)
+        fc = compute_forecast_performance(bt, yy, 20, 3)
+        for row in fc
+            @test row.y_pred_baseline == yy[20]
+            @test row.MAE_baseline ≈ abs(row.y_true - yy[20])
+            @test isfinite(row.WIS_baseline) && row.WIS_baseline >= 0
+        end
+
+        # Rolling windows: per-window and per-horizon comparisons.
+        rw = rolling_windows(:lm, timevect, yy; windowsize = 15, forecast_horizon = 2,
+                             dist = :nb1, M = 6, n_restarts = 2, windows = 1:4, seed = 3,
+                             verbose = false)
+        st = skill_trajectory(rw)
+        @test all(isfinite, st.WIS_fc_baseline)
+        @test st.rWIS_fc ≈ st.WIS_fc ./ st.WIS_fc_baseline
+        sb = skill_vs_baseline(rw)
+        @test sb.horizon_step == [1, 2]
+        @test all(sb.n_windows .== 4)
+        @test all(sb.share_better .>= 0) && all(sb.share_better .<= 1)
+        fs = forecast_skill_by_step(rw)
+        @test sb.rel_WIS[1] ≈ sum(fs.WIS[fs.horizon_step .== 1]) / sum(fs.WIS_baseline[fs.horizon_step .== 1])
+    end
+
+    @testset "bound flags (v0.4.0)" begin
+        timevect = collect(1.0:25.0)
+        clean = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        y = simulate_noisy_curve(clean, :poisson, 1.0, Random.Xoshiro(4))
+
+        # A well-determined fit: nothing on a bound.
+        f = fit_growth_model(:lm, timevect, y; dist = :poisson, rng = Random.Xoshiro(1))
+        @test isempty(f.at_lower) && isempty(f.at_upper)
+
+        # An interval for r that excludes the truth: r ends on its upper bound.
+        fr = fit_growth_model(:lm, timevect, y; dist = :poisson, rbounds = (1e-3, 0.1),
+                              rng = Random.Xoshiro(1))
+        @test :r in fr.at_upper
+
+        # Jalisco's situation: first observation 1, curve really starting near
+        # 20. The estimated initial value is capped at 5 * max(1, y1) = 5.
+        y2 = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 20.0, timevect)
+        y2[1] = 1.0
+        fi = fit_growth_model(:lm, timevect, y2; dist = :poisson, fix_I0 = false,
+                              rng = Random.Xoshiro(1))
+        @test isapprox(fi.I0, 5.0; atol = 1e-3)
+        @test :I0 in fi.at_upper
+
+        # Fixed parameters are never flagged (p and a are held at 1 for LM).
+        @test !(:p in fr.at_upper) && !(:a in fr.at_lower) && !(:I0 in fr.at_upper)
+
+        # Bootstrap: share of replicates on each bound. Replicates are simulated
+        # from the unconstrained fit (r ≈ 0.35) and refitted with r ≤ 0.1, so
+        # every one ends on the upper bound. (Bootstrapping `fr` instead would
+        # simulate from r = 0.1, and only some replicates would.)
+        b = run_bootstrap(:lm, timevect, y, f; dist = :poisson, M = 10, seed = 2,
+                          rbounds = (1e-3, 0.1))
+        sh = bound_shares(b)
+        @test sh.param[1] == :r && sh.upper[1] == 1.0
+        @test size(b.bound_flags) == (10, 7)
+
+        # Rolling windows report hits per window.
+        rw = rolling_windows(:lm, timevect, y; windowsize = 12, dist = :poisson, M = 4,
+                             n_restarts = 2, windows = 1:2, seed = 3, verbose = false,
+                             rbounds = (1e-3, 0.1))
+        st = skill_trajectory(rw)
+        @test all(occursin("r_upper", s) for s in st.bounds_hit)
+        redirect_stdout(devnull) do
+            @test (show(stdout, MIME"text/plain"(), rw); true)
+        end
     end
 
     @testset "compute_aicc" begin
