@@ -44,7 +44,7 @@ export WindowFit, RollingWindowResult, rolling_windows, compute_aicc,
 # ---------------------------------------------------------------------------
 
 """
-    compute_aicc(fit, dist; n_obs = length(fit.fitcurve) - 1)
+    compute_aicc(fit, dist; n_obs = length(fit.fitcurve) - fit.I0_fixed)
 
 Small-sample-corrected Akaike information criterion for a single
 `FitResult`, matching `getAICc()` in the R/MATLAB toolboxes:
@@ -77,8 +77,10 @@ every model's AICc on the same data by the same amount, so model rankings
 and AICc differences are unaffected -- but the absolute number is not a
 textbook AICc and should not be compared with one computed elsewhere.
 
-`n` defaults to the number of observations after the first: the first is
-the initial condition and is conditioned out of the fit (since v0.3.2).
+`n` defaults to the observations in the likelihood: all but the first when
+the initial value is fixed at it (conditioned out, since v0.3.2), all of
+them when it is estimated (`fix_I0 = false`), in which case `k` also counts
+the initial value.
 
 Returns `Inf` for a non-converged fit, and for a window too short to apply
 the correction at all (`n <= k + 1`), so a model that cannot be scored
@@ -89,12 +91,13 @@ negative-log-likelihood branch unconditionally, which overstates AICc under
 `dist = :normal`. Use this function instead.
 """
 function compute_aicc(fit::FitResult, dist::Symbol;
-                      n_obs::Integer = length(fit.fitcurve) - 1)
+                      n_obs::Integer = length(fit.fitcurve) - fit.I0_fixed)
     n = Int(n_obs)
     k_traj = MODEL_NPARAMS[fit.flag]
     # + residual variance (:normal), alpha (negative binomials), alpha and d
     # (:nbpow); nothing under :poisson.
-    k = k_traj + _n_dispersion(dist)
+    # An estimated initial value is one more fitted parameter.
+    k = k_traj + _n_dispersion(dist) + (fit.I0_fixed ? 0 : 1)
 
     (n - k - 1) <= 0 && return Inf
     correction = 2 * k + (2 * k * (k + 1)) / (n - k - 1)
@@ -264,7 +267,8 @@ forecast_skill_by_step(rw)      # one row per window x horizon step
 `windowsize`, `forecast_horizon`, `windows`, `dist`, `M` and `seed` as
 above. `alpha0`, `n_restarts`, `Kmax_mult` and `polish` are passed through
 to `fit_growth_model`; `n_restarts_boot` and `noise_reps` to
-`run_bootstrap`, together with `polish_boot`; `rbounds` to both. Left as `nothing`, each window gets
+`run_bootstrap`, together with `polish_boot`; `rbounds` to both; `fix_I0`
+to `fit_growth_model`, and the bootstrap follows the point fit. Left as `nothing`, each window gets
 the interval `default_rbounds` computes from its own observations. `verbose = true` prints one line per window as it finishes,
 which a long run needs -- pass `false` for silence.
 
@@ -306,6 +310,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          polish::Bool = true,
                          rbounds = nothing,
                          polish_boot::Bool = false,
+                         fix_I0::Bool = true,
                          seed::Union{Nothing,Integer} = nothing,
                          rng = Random.default_rng(),
                          verbose::Bool = true)
@@ -323,11 +328,11 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
     # A window needs more observations than the model has parameters, and
     # strictly more than k+1 for the AICc correction to exist at all. Catch
     # that here rather than handing back a window full of Inf.
-    k_min = MODEL_NPARAMS[flag] + _n_dispersion(dist)
-    windowsize >= k_min + 3 ||
+    k_min = MODEL_NPARAMS[flag] + _n_dispersion(dist) + (fix_I0 ? 0 : 1)
+    need = k_min + (fix_I0 ? 3 : 2)     # n in the likelihood must exceed k + 1
+    windowsize >= need ||
         error("windowsize = $windowsize is too short for $(MODEL_NAMES[flag]) under " *
-              "$dist, which estimates $k_min parameters; need at least $(k_min + 3) " *
-              "(the first observation is the initial condition).")
+              "$dist, which estimates $k_min parameters; need at least $need.")
     windowsize <= n ||
         error("windowsize = $windowsize exceeds the $n observations available.")
 
@@ -357,7 +362,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
         fit = fit_growth_model(flag, tw, yw;
                                dist = dist, alpha0 = alpha0,
                                n_restarts = n_restarts, Kmax_mult = Kmax_mult,
-                               polish = polish, rbounds = rbounds,
+                               polish = polish, rbounds = rbounds, fix_I0 = fix_I0,
                                rng = Random.Xoshiro(hash((master, i, :fit))))
 
         boot = run_bootstrap(flag, tw, yw, fit;
@@ -369,7 +374,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                              seed = hash((master, i, :boot)))
 
         cal = compute_calibration_performance(boot, yw)
-        aicc = compute_aicc(fit, dist; n_obs = windowsize - 1)
+        aicc = compute_aicc(fit, dist)
 
         # Score only the horizon steps that were actually observed. Checking
         # here rather than letting compute_forecast_performance refuse keeps
@@ -402,7 +407,7 @@ end
 # Accessors
 # ---------------------------------------------------------------------------
 
-const _PARAM_COLS = (:r, :p, :a, :K, :alpha, :d)
+const _PARAM_COLS = (:r, :p, :a, :K, :alpha, :d, :I0)
 
 """
     parameter_trajectory(rw; q = (0.025, 0.975))
@@ -452,7 +457,8 @@ function parameter_trajectory(rw::RollingWindowResult; q = (0.025, 0.975))
             a = med[:a], a_lo = lo[:a], a_hi = hi[:a],
             K = med[:K], K_lo = lo[:K], K_hi = hi[:K],
             alpha = med[:alpha], alpha_lo = lo[:alpha], alpha_hi = hi[:alpha],
-            d = med[:d], d_lo = lo[:d], d_hi = hi[:d])
+            d = med[:d], d_lo = lo[:d], d_hi = hi[:d],
+            I0 = med[:I0], I0_lo = lo[:I0], I0_hi = hi[:I0])
 end
 
 """

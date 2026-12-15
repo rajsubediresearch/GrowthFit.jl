@@ -178,7 +178,7 @@ import SpecialFunctions
                              dist = :normal, M = 10, forecast_horizon = 2)
         @test boot isa BootstrapResult
         @test boot.flag === :lm
-        @test size(boot.params, 2) == 6       # r, p, a, K, alpha, d (v0.4.0)
+        @test size(boot.params, 2) == 7       # r, p, a, K, alpha, d, I0 (v0.4.0)
         @test size(boot.fit_curves, 1) == length(timevect)
         @test size(boot.forecast_curves, 1) == length(timevect) + 2
         @test boot.n_success > 0
@@ -433,7 +433,7 @@ import SpecialFunctions
         # Bootstrap and rolling windows carry d through.
         b = run_bootstrap(:lm, timevect, yy, fp; dist = :nbpow, M = 8, seed = 3,
                           forecast_horizon = 2)
-        @test size(b.params, 2) == 6
+        @test size(b.params, 2) == 7
         @test all(0.6 - 1e-9 .<= b.params[:, 6]) && all(b.params[:, 6] .<= 5.0 + 1e-9)
         rw = rolling_windows(:lm, timevect, yy; windowsize = 15, dist = :nb2, M = 4,
                              n_restarts = 2, windows = 1:2, seed = 4, verbose = false)
@@ -441,6 +441,58 @@ import SpecialFunctions
         @test all(pt.d .== 2.0)
         @test_throws ErrorException fit_growth_model(:lm, timevect, yy; dist = :nb3)
         @test :nbpow in ERROR_STRUCTURES
+    end
+
+    @testset "estimated initial value (v0.4.0)" begin
+        # A clean LM curve starting from 5 cases, with the first observation
+        # recorded as 12. Fixed, the fit must start from 12. Estimated, the 12
+        # is part of the likelihood and pulls the estimate up a little (5.7 on
+        # this series): the MLE balances one point against the 24 that follow
+        # a curve starting at 5, so it lands near 5 and far from 12.
+        timevect = collect(1.0:25.0)
+        y = solve_incidence(:lm, 0.35, 1.0, 1.0, 3000.0, 5.0, timevect)
+        y[1] = 12.0
+        ff = fit_growth_model(:lm, timevect, y; dist = :poisson, rng = Random.Xoshiro(1))
+        fe = fit_growth_model(:lm, timevect, y; dist = :poisson, fix_I0 = false,
+                              rng = Random.Xoshiro(1))
+        @test ff.I0_fixed && !fe.I0_fixed
+        @test ff.I0 == 12.0
+        @test 4.5 < fe.I0 < 7.0
+        @test isapprox(fe.r, 0.35; rtol = 0.05)
+        # Search interval for I0: [max(1, 0.2*y1), 5*max(1, y1)].
+        @test max(1.0, 0.2 * 12) - 1e-9 <= fe.I0 <= 60.0 + 1e-9
+
+        # Estimated, the first observation is in the likelihood.
+        @test fe.objective ≈ negloglik(fe.fitcurve, y, :poisson, 1.0) rtol = 1e-8
+        @test ff.objective ≈ negloglik(ff.fitcurve[2:end], y[2:end], :poisson, 1.0) rtol = 1e-8
+
+        # AICc: n counts every observation and k the extra parameter.
+        n = length(y); k = MODEL_NPARAMS[:lm] + 1
+        @test compute_aicc(fe, :poisson) ≈ 2 * fe.objective + 2k + 2k * (k + 1) / (n - k - 1)
+
+        # Least squares: residual SD over all observations, one more parameter.
+        yn = y .+ 3 .* randn(Random.Xoshiro(2), length(y))
+        fn = fit_growth_model(:lm, timevect, yn; dist = :normal, fix_I0 = false,
+                              rng = Random.Xoshiro(3))
+        @test fn.alpha ≈ sqrt(sum(abs2, yn .- fn.fitcurve) / (n - MODEL_NPARAMS[:lm] - 1)) rtol = 1e-10
+
+        # The bootstrap resamples and re-estimates I0; with it fixed, it stays put.
+        be = run_bootstrap(:lm, timevect, y, fe; dist = :poisson, M = 12, seed = 5)
+        bf = run_bootstrap(:lm, timevect, y, ff; dist = :poisson, M = 12, seed = 5)
+        @test length(unique(be.params[:, 7])) > 1
+        @test all(bf.params[:, 7] .== 12.0)
+        c1 = simulate_noisy_curve(fill(50.0, 4), :poisson, 1.0, Random.Xoshiro(1))
+        @test c1[1] == 50.0
+        draws = [simulate_noisy_curve(fill(50.0, 4), :poisson, 1.0, Random.Xoshiro(s);
+                                      draw_first = true)[1] for s in 1:20]
+        @test length(unique(draws)) > 1
+
+        # Rolling windows pass it through and report it.
+        rw = rolling_windows(:lm, timevect, y; windowsize = 12, dist = :poisson, M = 4,
+                             n_restarts = 2, windows = 1:2, seed = 6, verbose = false,
+                             fix_I0 = false)
+        @test all(!w.fit.I0_fixed for w in rw)
+        @test haskey(parameter_trajectory(rw), :I0)
     end
 
     @testset "compute_aicc" begin

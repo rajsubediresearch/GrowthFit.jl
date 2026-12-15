@@ -18,21 +18,24 @@ export BootstrapResult, simulate_noisy_curve, run_bootstrap,
        compute_calibration_performance, compute_forecast_performance
 
 """
-    simulate_noisy_curve(mean_curve, dist, alpha, rng; d = 1.0)
+    simulate_noisy_curve(mean_curve, dist, alpha, rng; d = 1.0, draw_first = false)
 
 Simulate one noisy observation realization around `mean_curve` (a vector of
 weekly incidence means) under the chosen error structure. Used both to build
 bootstrap resampled datasets and (with more replicates) to build forecast
 prediction-interval bands. Negative binomial noise has variance
 `mu + alpha*mu^d`, with `d = 1` (`:nb1`), 2 (`:nb2`) or the given `d`
-(`:nbpow`).
+(`:nbpow`). The first value is copied from `mean_curve` (it is the fixed
+initial condition) unless `draw_first = true`, used when the initial value
+was estimated.
 """
 function simulate_noisy_curve(mean_curve::AbstractVector, dist::Symbol, alpha::Float64,
-                              rng=Random.default_rng(); d::Real = 1.0)
+                              rng=Random.default_rng(); d::Real = 1.0,
+                              draw_first::Bool = false)
     n = length(mean_curve)
     out = similar(mean_curve)
     out[1] = mean_curve[1]
-    for t in 2:n
+    for t in (draw_first ? 1 : 2):n
         mu = max(mean_curve[t], 1e-6)
         if dist == :normal
             out[t] = max(rand(rng, Normal(mu, alpha)), 0.0)
@@ -65,7 +68,7 @@ end
 struct BootstrapResult
     flag::Symbol
     dist::Symbol
-    params::Matrix{Float64}          # M x 6: r, p_exp, a, K, alpha, d
+    params::Matrix{Float64}          # M x 7: r, p_exp, a, K, alpha, d, I0
     fit_curves::Matrix{Float64}      # length(timevect) x M, calibration period, clean
     forecast_curves::Matrix{Float64} # length(timevect_forecast) x M, clean (no obs noise)
     forecast_noisy::Matrix{Float64}  # length(timevect_forecast) x (M*20), WITH obs noise (for PI bands)
@@ -172,13 +175,12 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
               "series has no residual degrees of freedom (too few points for " *
               "the model) or the fit failed.")
     end
-    I0 = ydata[1]
     n_cal = length(timevect)
     timevect_forecast = forecast_horizon > 0 ?
         vcat(timevect, timevect[end] .+ (1:forecast_horizon)) : timevect
     n_fc = length(timevect_forecast)
 
-    params = zeros(M, 6)
+    params = zeros(M, 7)
     fit_curves = zeros(n_cal, M)
     forecast_curves = zeros(n_fc, M)
     forecast_noisy_list = Vector{Matrix{Float64}}(undef, M)
@@ -197,18 +199,22 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     # (which reaches the other basin when the fit is poorly determined).
     # Through v0.3.2 replicates used only the heuristic guess plus a random
     # restart, despite the docstring.
-    start0 = [point_fit.r, point_fit.p_exp, point_fit.a, point_fit.K, point_fit.alpha, point_fit.d]
+    start0 = [point_fit.r, point_fit.p_exp, point_fit.a, point_fit.K, point_fit.alpha,
+              point_fit.d, point_fit.I0]
+    # An estimated initial value is resampled and re-estimated like any other
+    # parameter; a fixed one stays the first observation.
+    est_I0 = !point_fit.I0_fixed
     rngs = [Random.Xoshiro(hash((master, j))) for j in 1:M]
 
     Threads.@threads for j in 1:M
         rng_j = rngs[j]
         boot_data = simulate_noisy_curve(point_fit.fitcurve, dist, point_fit.alpha, rng_j;
-                                         d = point_fit.d)
+                                         d = point_fit.d, draw_first = est_I0)
 
         best = fit_growth_model(flag, timevect, boot_data;
                                 dist=dist, alpha0=point_fit.alpha,
                                 n_restarts=n_restarts_boot, rbounds=rb,
-                                start=start0,
+                                start=start0, fix_I0=!est_I0,
                                 polish=polish_boot, rng=rng_j)
 
         # Fallback to the point estimate if this replicate failed to converge,
@@ -216,9 +222,10 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
         # (mirrors the R version's fallback-to-point-estimate behavior).
         use = best.converged && isfinite(best.objective) ? best : point_fit
 
-        params[j, :] = [use.r, use.p_exp, use.a, use.K, use.alpha, use.d]
+        params[j, :] = [use.r, use.p_exp, use.a, use.K, use.alpha, use.d, use.I0]
 
-        curve_full = solve_incidence(flag, use.r, use.p_exp, use.a, use.K, I0, timevect_forecast)
+        curve_full = solve_incidence(flag, use.r, use.p_exp, use.a, use.K, use.I0,
+                                     timevect_forecast)
         if curve_full === nothing || any(!isfinite, curve_full)
             curve_full = fill(NaN, n_fc)
         end
@@ -228,7 +235,8 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
         noisy = zeros(n_fc, noise_reps)
         for k in 1:noise_reps
             noisy[:, k] = any(!isfinite, curve_full) ? fill(NaN, n_fc) :
-                          simulate_noisy_curve(curve_full, dist, use.alpha, rng_j; d = use.d)
+                          simulate_noisy_curve(curve_full, dist, use.alpha, rng_j; d = use.d,
+                                               draw_first = est_I0)
         end
         forecast_noisy_list[j] = noisy
 

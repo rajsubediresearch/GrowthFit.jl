@@ -232,7 +232,8 @@ under `:normal` (NaN when no degrees of freedom remain); 1 under
 `:poisson`. `objective` is the negative log-likelihood (SSE under
 `:normal`) of observations 2 to n; the first is the initial condition.
 `d` is the variance exponent: estimated under `:nbpow`, 2 under `:nb2`,
-1 otherwise.
+1 otherwise. `I0` is the initial value, `I0_fixed` whether it was held at the
+first observation (the default) or estimated (`fix_I0 = false`).
 """
 struct FitResult
     flag::Symbol
@@ -246,13 +247,14 @@ struct FitResult
     objective::Float64
     converged::Bool
     d::Float64
+    I0_fixed::Bool
 end
 
 """
     fit_growth_model(flag, timevect, ydata; dist=:nb1, alpha0=1.0,
                       # dist: :normal, :poisson, :nb1, :nb2 or :nbpow
                       n_restarts=5, Kmax_mult=1000.0, polish=true,
-                      rbounds=nothing, start=nothing)
+                      rbounds=nothing, start=nothing, fix_I0=true)
 
 Fit a single growth model to `ydata` via SLSQP (NLopt) with `n_restarts`
 random restarts (plus one warm start from a simple heuristic guess), keeping
@@ -277,9 +279,19 @@ the fixed cap of 20 used through v0.3.0 could bind on real data. The
 scaling follows GrowthPredict v1.1.0; the floor of 20 keeps the interval
 from ever being narrower than before. The other models keep `[1e-4, 20]`.
 
+## Initial value
+
+By default the initial value is the first observation, which the model then
+reproduces exactly, so that observation is left out of the likelihood.
+With `fix_I0 = false` the initial value is estimated in
+`[max(1, 0.2*y1), 5*max(1, y1)]` (capped at the observed total for models
+with a carrying capacity), the first observation is part of the likelihood,
+and the extra parameter is counted in AICc and in the least-squares residual
+degrees of freedom. Follows GrowthPredict (`fixI0 = 0`, v1.1.2-v1.1.3).
+
 ## Starting point
 
-`start = (r, p, a, K, alpha[, d])` adds a starting point to the heuristic warm
+`start = (r, p, a, K, alpha[, d[, I0]])` adds a starting point to the heuristic warm
 start (it does not replace it); values are clamped to the bounds and
 entries the model fixes are ignored. `run_bootstrap` uses it so every
 replicate starts from both the point estimate and the heuristic guess.
@@ -304,6 +316,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
                            polish::Bool=true,
                            rbounds=nothing,
                            start=nothing,
+                           fix_I0::Bool=true,
                            rng=Random.default_rng())
     dist in ERROR_STRUCTURES ||
         error("Unknown error structure: $dist. One of $(join(ERROR_STRUCTURES, ", ")).")
@@ -336,6 +349,16 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     dfix = dist == :nb2 ? 2.0 : 1.0
     lb = vcat(lb4, isnb ? 1e-8 : 1.0, dist == :nbpow ? 0.6 : dfix)
     ub = vcat(ub4, isnb ? 1e4  : 1.0, dist == :nbpow ? 5.0 : dfix)
+    # 7th coordinate: the initial value (see the docstring).
+    y1 = Float64(ydata[1])
+    if fix_I0
+        push!(lb, y1); push!(ub, y1)
+    else
+        I0ub = 5 * max(1.0, y1)
+        flag in (:glm, :grm, :lm, :rich) && (I0ub = min(I0ub, max(20.0, data_sum)))
+        push!(lb, min(max(1.0, 0.2 * y1), I0ub)); push!(ub, I0ub)
+    end
+    i1 = fix_I0 ? 2 : 1          # first observation in the likelihood
 
     # ---- Objective in the model's own units ------------------------------
     # The closure reads z by index rather than destructuring it into r, p_exp,
@@ -344,13 +367,15 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # the two as boxed, untyped variables, and every objective evaluation the
     # optimizer made paid for that.
     function nll_z(z)
-        yfit = solve_incidence(flag, z[1], z[2], z[3], z[4], I0, timevect)
+        yfit = solve_incidence(flag, z[1], z[2], z[3], z[4], z[7], timevect)
         yfit === nothing && return 1e10
         # The first observation is the initial condition (I0 = ydata[1]), so
         # the model reproduces it by construction: it carries no information
         # about the parameters and is conditioned out of the likelihood
         # (since v0.3.2; GrowthPredict v1.1.2).
-        return negloglik(@view(yfit[2:end]), @view(ydata[2:end]), dist, z[5]; d = z[6])
+        # With fix_I0 = false the first observation is predicted, not
+        # reproduced, and is part of the likelihood (i1 = 1).
+        return negloglik(@view(yfit[i1:end]), @view(ydata[i1:end]), dist, z[5]; d = z[6])
     end
 
     # ---- Search coordinates (v0.4.0) --------------------------------------
@@ -370,8 +395,8 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     tub = [logc[j] ? log10(ub[i]) : ub[i] for (j, i) in enumerate(free)]
 
     function to_z(u)
-        z = Vector{eltype(u)}(undef, 6)
-        for i in 1:6
+        z = Vector{eltype(u)}(undef, 7)
+        for i in 1:7
             z[i] = lb[i]
         end
         for (j, i) in enumerate(free)
@@ -385,7 +410,7 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
                       (tub[j] - tlb[j]), 0.0, 1.0) for (j, i) in enumerate(free)]
     end
 
-    warm = clamp.([max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0, 1.0], lb, ub)
+    warm = clamp.([max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0, 1.0, y1], lb, ub)
     f_warm = nll_z(warm)
     fscale = (isfinite(f_warm) && 0 < abs(f_warm) < 1e10) ? abs(f_warm) : 1.0
     obj_u(u, _p) = nll_z(to_z(u)) / fscale
@@ -407,9 +432,8 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # flat ridge in K, and replicates started only there stayed on it
     # (Richards, Jalisco, window ending week 24: forecast WIS 483.7 against
     # 148.5 with v0.3.2). The heuristic start reaches the other basin.
-    if start !== nothing && length(start) in (5, 6) && all(isfinite, start)
-        z_s = length(start) == 6 ? collect(Float64, start) :
-                                   vcat(collect(Float64, start), warm[6])
+    if start !== nothing && length(start) in (5, 6, 7) && all(isfinite, start)
+        z_s = vcat(collect(Float64, start), warm[length(start)+1:7])
         push!(guesses, to_u(clamp.(z_s, lb, ub)))
     end
     for _ in 1:n_restarts
@@ -484,10 +508,10 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
             @warn "All optimizer attempts failed for flag=$flag. First exception was:" exception=(first_error, catch_backtrace())
         end
         return FitResult(flag, NaN, NaN, NaN, NaN, I0, alpha0, fill(NaN, length(timevect)),
-                         Inf, false, NaN)
+                         Inf, false, NaN, fix_I0)
     end
 
-    r, p_exp, a, K, alpha, d = best
+    r, p_exp, a, K, alpha, d, I0 = best
     fitcurve = solve_incidence(flag, r, p_exp, a, K, I0, timevect)
     if dist == :normal && fitcurve !== nothing
         # Under least squares `alpha` is not estimated by the optimizer (it is
@@ -496,13 +520,15 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
         # the 1 was used as-is, so bootstrap noise had SD 1 case and :normal
         # intervals were far too narrow. Denominator: observations after the
         # first, minus free trajectory parameters (GrowthPredict v1.1.3).
-        df = length(ydata) - 1 - MODEL_NPARAMS[flag]
-        sse = sum(abs2, @view(ydata[2:end]) .- @view(fitcurve[2:end]))
+        # Observations in the likelihood, minus fitted curve parameters
+        # (including I0 when estimated; the variance is not one of them).
+        df = length(ydata) - (i1 - 1) - MODEL_NPARAMS[flag] - (fix_I0 ? 0 : 1)
+        sse = sum(abs2, @view(ydata[i1:end]) .- @view(fitcurve[i1:end]))
         alpha = df > 0 ? sqrt(sse / df) : NaN
     end
     return FitResult(flag, r, p_exp, a, K, I0, alpha,
                      fitcurve === nothing ? fill(NaN, length(timevect)) : fitcurve,
-                     best_obj, true, d)
+                     best_obj, true, d, fix_I0)
 end
 
 end # module
