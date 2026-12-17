@@ -31,7 +31,8 @@ module RollingWindows
 using Random, Statistics
 
 using ..GrowthModels: MODEL_NPARAMS, MODEL_NAMES
-using ..FitGrowthModel: FitResult, fit_growth_model, ERROR_STRUCTURES, _n_dispersion
+using ..FitGrowthModel: FitResult, fit_growth_model, ERROR_STRUCTURES, _n_dispersion,
+                        K_BOUND_MODES
 using ..BootstrapUncertainty: BootstrapResult, run_bootstrap,
                               compute_calibration_performance,
                               compute_forecast_performance
@@ -274,8 +275,10 @@ forecast_skill_by_step(rw)      # one row per window x horizon step
 above. `alpha0`, `n_restarts`, `Kmax_mult` and `polish` are passed through
 to `fit_growth_model`; `n_restarts_boot` and `noise_reps` to
 `run_bootstrap`, together with `polish_boot`; `rbounds` to both; `fix_I0`
-to `fit_growth_model`, and the bootstrap follows the point fit. Left as `nothing`, each window gets
-the interval `default_rbounds` computes from its own observations. `verbose = true` prints one line per window as it finishes,
+to `fit_growth_model`, and the bootstrap follows the point fit. Left as
+`nothing`, `rbounds` gives each window the interval `default_rbounds`
+computes from its own observations. `kbound` (see `K_BOUND_MODES`) goes to
+both, and `Kmax_mult` to the bootstrap as well. `verbose = true` prints one line per window as it finishes,
 which a long run needs -- pass `false` for silence.
 
 # Cost
@@ -317,6 +320,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                          rbounds = nothing,
                          polish_boot::Bool = false,
                          fix_I0::Bool = true,
+                         kbound::Symbol = :latent,
                          baseline_window::Integer = 1,
                          seed::Union{Nothing,Integer} = nothing,
                          rng = Random.default_rng(),
@@ -325,6 +329,8 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
         error("Unknown model flag: $flag. One of $(sort(collect(keys(MODEL_NPARAMS)))).")
     dist in ERROR_STRUCTURES ||
         error("Unknown error structure: $dist. One of $(join(ERROR_STRUCTURES, ", ")).")
+    kbound in K_BOUND_MODES ||
+        error("Unknown kbound: $kbound. One of $(join(K_BOUND_MODES, ", ")).")
 
     n = length(ydata)
     length(timevect) == n ||
@@ -370,6 +376,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                                dist = dist, alpha0 = alpha0,
                                n_restarts = n_restarts, Kmax_mult = Kmax_mult,
                                polish = polish, rbounds = rbounds, fix_I0 = fix_I0,
+                               kbound = kbound,
                                rng = Random.Xoshiro(hash((master, i, :fit))))
 
         boot = run_bootstrap(flag, tw, yw, fit;
@@ -378,6 +385,7 @@ function rolling_windows(flag::Symbol, timevect::AbstractVector, ydata::Abstract
                              n_restarts_boot = n_restarts_boot,
                              noise_reps = noise_reps, rbounds = rbounds,
                              polish_boot = polish_boot,
+                             kbound = kbound, Kmax_mult = Kmax_mult,
                              seed = hash((master, i, :boot)))
 
         cal = compute_calibration_performance(boot, yw)

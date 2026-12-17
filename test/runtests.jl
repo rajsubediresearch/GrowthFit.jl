@@ -596,6 +596,85 @@ import SpecialFunctions
         end
     end
 
+    @testset "saturation level K > I0 (v0.4.1)" begin
+        # GrowthPredict v1.2.2's regression series (python/tests/test_K_bounds.py).
+        counts = [5.0, 4, 6, 9, 10, 9, 5, 3, 1, 2, 1, 3, 2]     # total 60
+        small  = [2.0, 1, 2, 3, 2, 1, 1, 0, 1, 1, 0, 1]         # total 15
+        tv(y) = collect(0.0:(length(y) - 1))
+        @test K_BOUND_MODES == (:latent, :legacy)
+
+        # Poisson LM with the first observation fixed. GrowthPredict's
+        # reference values, from a direct minimisation of the Poisson NLL,
+        # are K = 57.4265 and 14.5147: both below the observed total.
+        f1 = fit_growth_model(:lm, tv(counts), counts; dist = :poisson,
+                              rng = Random.Xoshiro(1))
+        @test isapprox(f1.K, 57.4265; rtol = 2e-3)
+        @test f1.K < sum(counts)
+        f2 = fit_growth_model(:lm, tv(small), small; dist = :poisson,
+                              rng = Random.Xoshiro(1))
+        @test isapprox(f2.K, 14.5147; rtol = 2e-3)
+        # :legacy keeps LM's floor of 20, which binds here and fits worse.
+        f2l = fit_growth_model(:lm, tv(small), small; dist = :poisson, kbound = :legacy,
+                               rng = Random.Xoshiro(1))
+        @test isapprox(f2l.K, 20.0; rtol = 1e-5)
+        @test :K in f2l.at_lower
+        @test f2.objective < f2l.objective
+
+        # Every model with a K, initial value fixed or estimated: K > I0 and
+        # the fitted incidence is never negative.
+        for flag in (:glm, :grm, :lm, :rich), fix in (true, false)
+            f = fit_growth_model(flag, tv(counts), counts; dist = :poisson, fix_I0 = fix,
+                                 n_restarts = 3, rng = Random.Xoshiro(2))
+            @test f.converged
+            @test f.K > f.I0
+            @test all(>=(0), f.fitcurve)
+        end
+
+        # Every bootstrap replicate keeps the constraint, with the initial
+        # value resampled and re-estimated, and some fall below the total.
+        fe = fit_growth_model(:lm, tv(counts), counts; dist = :poisson, fix_I0 = false,
+                              rng = Random.Xoshiro(3))
+        b = run_bootstrap(:lm, tv(counts), counts, fe; dist = :poisson, M = 12, seed = 4)
+        @test all(b.params[:, 4] .> b.params[:, 7])
+        @test length(unique(b.params[:, 7])) > 1
+        @test minimum(b.params[:, 4]) < sum(counts)
+
+        # Search limits from the data. Under :legacy an estimated initial
+        # value of a model with a K is capped at max(20, total); under
+        # :latent only K bounds it.
+        sb = GrowthFit.FitGrowthModel._search_box
+        y = [10.0, 1, 1, 1]
+        @test sb(:lm, y, 1000.0, false, :legacy).I0hi == 20.0
+        @test sb(:lm, y, 1000.0, false, :latent).I0hi == 50.0
+        @test sb(:ggm, y, 1000.0, false, :legacy).I0hi == 50.0
+        bx = sb(:lm, y, 1000.0, true, :latent)
+        @test bx.I0lo == bx.I0hi == 10.0 && bx.Kmax == 13000.0
+
+        # Models without a K ignore kbound.
+        g1 = fit_growth_model(:ggm, tv(counts), counts; dist = :poisson,
+                              rng = Random.Xoshiro(5))
+        g2 = fit_growth_model(:ggm, tv(counts), counts; dist = :poisson, kbound = :legacy,
+                              rng = Random.Xoshiro(5))
+        @test g1.objective == g2.objective && g1.r == g2.r
+
+        # An initial value at or above the cap on K cannot be fitted.
+        @test_throws ErrorException fit_growth_model(:lm, collect(1.0:6.0),
+            [5000.0, 10, 10, 10, 10, 10]; dist = :poisson, Kmax_mult = 1e-3)
+        @test_throws ErrorException fit_growth_model(:lm, tv(counts), counts;
+                                                     kbound = :observed)
+        @test_throws ErrorException run_bootstrap(:lm, tv(counts), counts, f1;
+                                                  dist = :poisson, M = 2, kbound = :x)
+        @test_throws ErrorException rolling_windows(:lm, tv(counts), counts;
+                                                    windowsize = 10, kbound = :x,
+                                                    verbose = false)
+
+        # Rolling windows pass it through.
+        rw = rolling_windows(:lm, tv(counts), counts; windowsize = 10, dist = :poisson,
+                             M = 4, n_restarts = 2, windows = 1:2, seed = 6,
+                             verbose = false, fix_I0 = false)
+        @test all(w.fit.K > w.fit.I0 for w in rw)
+    end
+
     @testset "compute_aicc" begin
         # Noisy rather than noiseless: a fit to its own generating curve can
         # drive SSE to within rounding of zero, where the least-squares AICc

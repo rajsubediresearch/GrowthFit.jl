@@ -34,7 +34,8 @@ using ADTypes: AutoForwardDiff
 
 using ..GrowthModels: growth_rhs!, MODEL_NPARAMS
 
-export solve_incidence, negloglik, fit_growth_model, FitResult, ERROR_STRUCTURES
+export solve_incidence, negloglik, fit_growth_model, FitResult, ERROR_STRUCTURES,
+       K_BOUND_MODES
 
 """
     solve_incidence(flag, r, p_exp, a, K, I0, timevect; reltol=1e-8, abstol=1e-8)
@@ -216,6 +217,48 @@ const ERROR_STRUCTURES = (:normal, :poisson, :nb1, :nb2, :nbpow)
 # Names of the seven coordinates of the search vector, in order.
 const _PARAM_NAMES = (:r, :p, :a, :K, :alpha, :d, :I0)
 
+"""
+    K_BOUND_MODES
+
+How the saturation level `K` of GLM, GRM, LM and Richards is bounded below:
+
+  * `:latent` (default since v0.4.1) -- the only floor is the initial value,
+    `K > I0`. Noisy counts can add up to more than the mean final size, so the
+    fitted `K` may be below the observed total, and below 20.
+  * `:legacy` -- the bounds of v0.4.0: `K >= 20` for LM and `K >= 1` for the
+    other three, with nothing tying `K` to `I0`. Reproduces earlier results.
+
+Follows GrowthPredict v1.2.2 (`kBoundMode`, `"latent"` / `"legacy"`).
+"""
+const K_BOUND_MODES = (:latent, :legacy)
+
+const _SATURATING = (:glm, :grm, :lm, :rich)
+
+# Search limits that come from the data: the upper limit on K and the interval
+# for the initial value. run_bootstrap computes them once from the observed
+# series and hands them to every replicate (`box`), so a replicate's interval
+# does not move with its own noise (GrowthPredict passes the observed-data box
+# to every bootstrap refit). In :legacy mode replicates recompute them, as in
+# v0.4.0.
+function _search_box(flag::Symbol, ydata::AbstractVector, Kmax_mult::Real,
+                     fix_I0::Bool, kbound::Symbol)
+    data_sum = sum(ydata)
+    y1 = Float64(ydata[1])
+    latent = kbound == :latent && flag in _SATURATING
+    Kmax = max(Kmax_mult * data_sum, 1000.0)
+    if fix_I0
+        I0lo = I0hi = y1
+    else
+        I0hi = 5 * max(1.0, y1)
+        # Through v0.4.0 the initial value was also capped at the observed
+        # total for models with a K. Under :latent the K > I0 constraint
+        # replaces that cap.
+        (!latent && flag in _SATURATING) && (I0hi = min(I0hi, max(20.0, data_sum)))
+        I0lo = min(max(1.0, 0.2 * y1), I0hi)
+    end
+    return (Kmax = Float64(Kmax), I0lo = Float64(I0lo), I0hi = Float64(I0hi))
+end
+
 # Parameters an error structure adds to the trajectory parameters, for AICc:
 # the residual variance under :normal, alpha under the negative binomials,
 # and alpha and d under :nbpow.
@@ -266,7 +309,8 @@ end
     fit_growth_model(flag, timevect, ydata; dist=:nb1, alpha0=1.0,
                       # dist: :normal, :poisson, :nb1, :nb2 or :nbpow
                       n_restarts=5, Kmax_mult=1000.0, polish=true,
-                      rbounds=nothing, start=nothing, fix_I0=true)
+                      rbounds=nothing, start=nothing, fix_I0=true,
+                      kbound=:latent)
 
 Fit a single growth model to `ydata` via SLSQP (NLopt) with `n_restarts`
 random restarts (plus one warm start from a simple heuristic guess), keeping
@@ -296,10 +340,24 @@ from ever being narrower than before. The other models keep `[1e-4, 20]`.
 By default the initial value is the first observation, which the model then
 reproduces exactly, so that observation is left out of the likelihood.
 With `fix_I0 = false` the initial value is estimated in
-`[max(1, 0.2*y1), 5*max(1, y1)]` (capped at the observed total for models
-with a carrying capacity), the first observation is part of the likelihood,
+`[max(1, 0.2*y1), 5*max(1, y1)]` (for models with a carrying capacity, kept
+below `K`; under `kbound = :legacy`, capped at the observed total instead),
+the first observation is part of the likelihood,
 and the extra parameter is counted in AICc and in the least-squares residual
 degrees of freedom. Follows GrowthPredict (`fixI0 = 0`, v1.1.2-v1.1.3).
+
+## Saturation level `K`
+
+For GLM, GRM, LM and Richards, `K` is searched between the initial value and
+`max(Kmax_mult * sum(ydata), 1000)`, and every point the optimizer tries has
+`K > I0` (by a relative margin of 1e-6). With an estimated initial value the
+search coordinate for `K` is the gap `K - I0`, on the log scale, so the
+constraint holds without cutting off part of either interval. The fitted `K`
+can be below the observed total: counts are noisy, and their sum can exceed
+the mean final size. `kbound = :legacy` restores the v0.4.0 floors (20 for LM,
+1 otherwise, no link to `I0`); see `K_BOUND_MODES`. Follows GrowthPredict
+v1.2.2, which reports better interval coverage for logistic growth under
+Poisson noise with the new bound.
 
 ## Starting point
 
@@ -329,27 +387,37 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
                            rbounds=nothing,
                            start=nothing,
                            fix_I0::Bool=true,
+                           kbound::Symbol=:latent,
+                           box=nothing,
                            rng=Random.default_rng())
     dist in ERROR_STRUCTURES ||
         error("Unknown error structure: $dist. One of $(join(ERROR_STRUCTURES, ", ")).")
+    kbound in K_BOUND_MODES ||
+        error("Unknown kbound: $kbound. One of $(join(K_BOUND_MODES, ", ")).")
     I0 = ydata[1]
     data_sum = sum(ydata)
     data_max = maximum(ydata)
+    # `box` is internal: run_bootstrap passes the observed series' limits.
+    bx = box === nothing ? _search_box(flag, ydata, Kmax_mult, fix_I0, kbound) : box
+    latent = kbound == :latent && flag in _SATURATING
 
     # Bounds: [r, p_exp, a, K, alpha]. Unused entries for a given flag are
     # still bounded (kept fixed at 1 via LB==UB) so the optimizer's
     # parameter vector length stays constant across models.
-    Kmax = max(Kmax_mult * data_sum, 1000.0)
+    Kmax = bx.Kmax
+    # Lower limit on K before the K > I0 constraint (v0.4.1): none under
+    # :latent; under :legacy 20 for LM and 1 for the others, as in v0.4.0.
+    Klo_lm, Klo = latent ? (0.0, 0.0) : (20.0, 1.0)
     rlb, rub = rbounds === nothing ? default_rbounds(flag, timevect, ydata) :
                                      _check_rbounds(rbounds)
 
     bounds = Dict(
         :exp  => (lb=[rlb, 1.0, 1.0, 1.0],       ub=[rub, 1.0, 1.0, 1.0]),
         :ggm  => (lb=[rlb, 0.01, 1.0, 1.0],      ub=[rub, 1.0, 1.0, 1.0]),
-        :glm  => (lb=[rlb, 0.01, 1.0, 1.0],      ub=[rub, 1.0, 1.0, Kmax]),
-        :grm  => (lb=[rlb, 0.01, 0.0, 1.0],      ub=[rub, 1.0, 10.0, Kmax]),
-        :lm   => (lb=[rlb, 1.0, 1.0, 20.0],      ub=[rub, 1.0, 1.0, Kmax]),
-        :rich => (lb=[rlb, 1.0, 0.0, 1.0],       ub=[rub, 1.0, 10.0, Kmax]),
+        :glm  => (lb=[rlb, 0.01, 1.0, Klo],      ub=[rub, 1.0, 1.0, Kmax]),
+        :grm  => (lb=[rlb, 0.01, 0.0, Klo],      ub=[rub, 1.0, 10.0, Kmax]),
+        :lm   => (lb=[rlb, 1.0, 1.0, Klo_lm],    ub=[rub, 1.0, 1.0, Kmax]),
+        :rich => (lb=[rlb, 1.0, 0.0, Klo],       ub=[rub, 1.0, 10.0, Kmax]),
         :gom  => (lb=[rlb, 1.0, 0.0, 1.0],       ub=[rub, 1.0, 10.0, 1.0]),
     )
     lb4, ub4 = bounds[flag].lb, bounds[flag].ub
@@ -363,14 +431,27 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     ub = vcat(ub4, isnb ? 1e4  : 1.0, dist == :nbpow ? 5.0 : dfix)
     # 7th coordinate: the initial value (see the docstring).
     y1 = Float64(ydata[1])
-    if fix_I0
-        push!(lb, y1); push!(ub, y1)
-    else
-        I0ub = 5 * max(1.0, y1)
-        flag in (:glm, :grm, :lm, :rich) && (I0ub = min(I0ub, max(20.0, data_sum)))
-        push!(lb, min(max(1.0, 0.2 * y1), I0ub)); push!(ub, I0ub)
-    end
+    push!(lb, bx.I0lo); push!(ub, bx.I0hi)
     i1 = fix_I0 ? 2 : 1          # first observation in the likelihood
+
+    # K > I0 (v0.4.1, GrowthPredict v1.2.2). With K below the initial value
+    # the curve declines from the start and the incidence is negative; through
+    # v0.4.0 nothing ruled that out, and negloglik floored such values at
+    # 0.001 instead of rejecting them. The margin depends only on the bounds
+    # of I0, never on a bootstrap replicate's counts.
+    gap = 0.0
+    joint = false
+    if latent
+        gap = 1e-6 * max(1.0, lb[7])
+        lb[4] = max(lb[4], lb[7] + gap)
+        ub[7] = min(ub[7], ub[4] - gap)
+        (lb[7] < 0 || lb[4] > ub[4] || ub[7] < lb[7]) &&
+            error("Infeasible bounds: need 0 <= I0 < K, but the initial value " *
+                  "($(lb[7])) is not below the upper limit on K ($(ub[4])). " *
+                  "Raise Kmax_mult.")
+        # Both free and overlapping: search K through the gap K - I0.
+        joint = ub[4] > lb[4] && ub[7] > lb[7] && ub[7] + gap > lb[4]
+    end
 
     # ---- Objective in the model's own units ------------------------------
     # The closure reads z by index rather than destructuring it into r, p_exp,
@@ -406,6 +487,11 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     tlb = [logc[j] ? log10(lb[i]) : lb[i] for (j, i) in enumerate(free)]
     tub = [logc[j] ? log10(ub[i]) : ub[i] for (j, i) in enumerate(free)]
 
+    # Under `joint`, K's unit coordinate spans the feasible gap K - I0 at the
+    # current I0, on the log scale: from max(gap, lb_K - I0) to ub_K - I0.
+    jK = joint ? findfirst(==(4), free) : 0
+    gap_limits(I0v) = (lo = max(gap, lb[4] - I0v); (lo, max(lo, ub[4] - I0v)))
+
     function to_z(u)
         z = Vector{eltype(u)}(undef, 7)
         for i in 1:7
@@ -415,14 +501,29 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
             t = tlb[j] + u[j] * (tub[j] - tlb[j])
             z[i] = logc[j] ? exp10(t) : t
         end
+        if joint
+            lo, hi = gap_limits(z[7])
+            llo, lhi = log10(lo), log10(hi)
+            w = exp10(lhi > llo ? llo + u[jK] * (lhi - llo) : llo)
+            z[4] = clamp(z[7] + w, lb[4], ub[4])
+        end
         return z
     end
     function to_u(z)
-        return [clamp(((logc[j] ? log10(max(z[i], lb[i])) : z[i]) - tlb[j]) /
-                      (tub[j] - tlb[j]), 0.0, 1.0) for (j, i) in enumerate(free)]
+        u = [clamp(((logc[j] ? log10(max(z[i], lb[i])) : z[i]) - tlb[j]) /
+                   (tub[j] - tlb[j]), 0.0, 1.0) for (j, i) in enumerate(free)]
+        if joint
+            I0v = clamp(z[7], lb[7], ub[7])
+            lo, hi = gap_limits(I0v)
+            w = max(gap, z[4] - I0v)
+            u[jK] = hi > lo ? clamp((log10(w) - log10(lo)) / (log10(hi) - log10(lo)),
+                                    0.0, 1.0) : 0.0
+        end
+        return u
     end
 
     warm = clamp.([max(rlb, 0.1), 0.9, 1.0, min(data_sum, Kmax), alpha0, 1.0, y1], lb, ub)
+    latent && (warm[4] = min(ub[4], max(warm[4], warm[7] + gap)))
     f_warm = nll_z(warm)
     fscale = (isfinite(f_warm) && 0 < abs(f_warm) < 1e10) ? abs(f_warm) : 1.0
     obj_u(u, _p) = nll_z(to_z(u)) / fscale
@@ -518,7 +619,8 @@ function fit_growth_model(flag::Symbol, timevect::AbstractVector, ydata::Abstrac
     # Which estimated coordinates ended on a bound (v0.4.0). Checked on the
     # unit cube, so the tolerance is relative to each search interval (on the
     # log scale for r, K and alpha). Follows GrowthPredict's fitDiagnostics
-    # atLB / atUB.
+    # atLB / atUB. Under `joint`, K at its lower bound means K at the initial
+    # value (GrowthPredict's effectiveLB).
     at_lower, at_upper = Symbol[], Symbol[]
     if best_u !== nothing
         for (j, i) in enumerate(free)

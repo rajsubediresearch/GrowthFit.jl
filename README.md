@@ -12,6 +12,24 @@ gradient descent, data-scaled bounds on the carrying capacity `K`, and a
 sanity guard on implausibly-scaled trajectories under negative-binomial
 error.
 
+## What's new in 0.4.1
+
+**The saturation level `K` is bounded by the initial value, not by 20.** For
+GLM, GRM, LM and Richards, every point the optimizer tries now has `K > I0`,
+and nothing else holds `K` up. Through 0.4.0, `K` could fall below the
+initial value, where the curve declines from the start and the incidence is
+negative (the likelihood then floored those values instead of rejecting
+them), while LM's `K` could not go below 20. Noisy counts can add up to more
+than the mean final size, so the fitted `K` may now be below the observed
+total. On GrowthPredict's 12-week Poisson test series (total 15), LM's `K`
+moves from the old floor of 20 to 14.5. The same change in GrowthPredict
+v1.2.2 improved interval coverage for logistic growth under Poisson noise.
+With an estimated initial value the optimizer searches `K` through the gap
+`K - I0`, and every bootstrap replicate shares the observed series' limits
+on `K` and `I0`. `kbound = :legacy` (in `fit_growth_model`, `run_bootstrap`
+and `rolling_windows`) reproduces 0.4.0. Fits far from the bounds, such as
+Jalisco's, are unaffected.
+
 ## What's new in 0.4.0
 
 **Much faster.** The optimizer now searches in rescaled coordinates (every
