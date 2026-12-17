@@ -12,7 +12,8 @@ module BootstrapUncertainty
 
 using Random, Distributions, Statistics
 
-using ..FitGrowthModel: solve_incidence, fit_growth_model, FitResult, default_rbounds
+using ..FitGrowthModel: solve_incidence, fit_growth_model, FitResult, default_rbounds,
+                        K_BOUND_MODES, _search_box
 
 export BootstrapResult, simulate_noisy_curve, run_bootstrap,
        compute_calibration_performance, compute_forecast_performance,
@@ -81,7 +82,7 @@ end
     run_bootstrap(flag, timevect, ydata, point_fit; dist=:nb1, M=300,
                   forecast_horizon=0, n_restarts_boot=1, noise_reps=20,
                   seed=nothing, rbounds=nothing, polish_boot=false,
-                  rng=Random.default_rng())
+                  kbound=:latent, Kmax_mult=1000.0, rng=Random.default_rng())
 
 Run `M` bootstrap replicates. `point_fit` is a `FitResult` from
 `fit_growth_model` on the original data -- each replicate is warm-started
@@ -135,6 +136,15 @@ data-scaled interval recomputed for each resampled series would move with
 the noise and could exclude the fitted value (GrowthPredict fixes the
 bootstrap box to the observed-data fit for the same reason).
 
+## Bounds on `K` and the initial value
+
+`kbound` is passed to every replicate's `fit_growth_model` (see
+`K_BOUND_MODES`); use the value the point fit used. Under the default
+`:latent`, every replicate also gets the same upper limit on `K` and the same
+interval for an estimated initial value, computed once from the observed
+`ydata` with `Kmax_mult`, for the reason given for `r` above. Under
+`:legacy` each replicate recomputes them from its own counts, as in v0.4.0.
+
 ## Reproducibility
 
 Replicate `j` draws from its own `Xoshiro` stream, derived deterministically
@@ -170,7 +180,11 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
                        seed::Union{Nothing,Integer}=nothing,
                        rbounds=nothing,
                        polish_boot::Bool=false,
+                       kbound::Symbol=:latent,
+                       Kmax_mult::Float64=1000.0,
                        rng=Random.default_rng())
+    kbound in K_BOUND_MODES ||
+        error("Unknown kbound: $kbound. One of $(join(K_BOUND_MODES, ", ")).")
     if dist == :normal && !(isfinite(point_fit.alpha) && point_fit.alpha >= 0)
         error("run_bootstrap: under dist=:normal the noise level is the fit's " *
               "residual SD, which is $(point_fit.alpha). That happens when the " *
@@ -207,6 +221,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
     # An estimated initial value is resampled and re-estimated like any other
     # parameter; a fixed one stays the first observation.
     est_I0 = !point_fit.I0_fixed
+    box = kbound == :legacy ? nothing : _search_box(flag, ydata, Kmax_mult, !est_I0, kbound)
     rngs = [Random.Xoshiro(hash((master, j))) for j in 1:M]
 
     Threads.@threads for j in 1:M
@@ -218,6 +233,7 @@ function run_bootstrap(flag::Symbol, timevect::AbstractVector, ydata::AbstractVe
                                 dist=dist, alpha0=point_fit.alpha,
                                 n_restarts=n_restarts_boot, rbounds=rb,
                                 start=start0, fix_I0=!est_I0,
+                                kbound=kbound, box=box,
                                 polish=polish_boot, rng=rng_j)
 
         # Fallback to the point estimate if this replicate failed to converge,
